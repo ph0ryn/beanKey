@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use beankey_converter::{
-    ConversionSession, DictionaryStore, InputStyle, InputTableRegistry, NormalConverter,
-    TextTransform,
+    ComposingCount, ConversionSession, DictionaryStore, InputStyle, InputTableId,
+    InputTableRegistry, NormalConverter, TextTransform,
 };
 
 fn dictionary_root() -> PathBuf {
@@ -45,6 +45,86 @@ fn resolves_pending_roman_input_at_the_desktop_conversion_boundary() {
     session.insert_composition_separator(InputStyle::RomanToKana, &tables);
     assert_eq!(session.composing().surface(), "かん");
     assert_eq!(session.composing().input().len(), input_count);
+}
+
+#[test]
+fn remaining_text_matches_prefix_completion_without_changing_the_session() {
+    let dictionary = DictionaryStore::open(dictionary_root()).unwrap();
+    let converter = NormalConverter::new(&dictionary);
+    let tables = InputTableRegistry::new();
+    let mut seed = ConversionSession::new();
+    seed.insert_str("あ", InputStyle::Direct, &tables);
+    let mut candidate = seed.request_candidates(&converter, &tables, 1).unwrap()[0].clone();
+    let grapheme_input = "a\u{301}👨‍👩‍👧‍👦か\u{3099}";
+
+    for style in [
+        InputStyle::Direct,
+        InputStyle::RomanToKana,
+        InputStyle::Mapped(InputTableId::DefaultAzik),
+        InputStyle::Mapped(InputTableId::DefaultKanaJis),
+        InputStyle::Mapped(InputTableId::DefaultKanaUs),
+    ] {
+        for input in [
+            "",
+            "k",
+            "kan",
+            "kya",
+            "gattu",
+            "nihongonyuuryoku",
+            "かな漢字",
+            grapheme_input,
+        ] {
+            let mut session = ConversionSession::new();
+            session.insert_str(input, style.clone(), &tables);
+            if style == InputStyle::Direct && input == grapheme_input {
+                assert_eq!(session.composing().surface_graphemes().len(), 3);
+            }
+            for stage in 0..6 {
+                match stage {
+                    1 => {
+                        session.move_cursor(-2);
+                    }
+                    2 => session.insert_str("きゃ", InputStyle::Direct, &tables),
+                    3 => session.delete_backward(1, &tables),
+                    4 => session.begin_segment_request(&tables),
+                    5 => session.end_segment_request(),
+                    _ => {}
+                }
+                let original = session.composing().clone();
+                let surface_len = original.surface_graphemes().len();
+                let counts = (0..=surface_len + 1)
+                    .map(ComposingCount::Surface)
+                    .chain([ComposingCount::Surface(usize::MAX)])
+                    .chain((0..=original.input().len()).map(ComposingCount::Input))
+                    .chain([
+                        ComposingCount::Composite(
+                            Box::new(ComposingCount::Surface(1)),
+                            Box::new(ComposingCount::Surface(1)),
+                        ),
+                        ComposingCount::Composite(
+                            Box::new(ComposingCount::Input(1)),
+                            Box::new(ComposingCount::Surface(1)),
+                        ),
+                        ComposingCount::Composite(
+                            Box::new(ComposingCount::Surface(1)),
+                            Box::new(ComposingCount::Input(1)),
+                        ),
+                    ]);
+                for count in counts {
+                    candidate.composing_count = count.clone();
+                    let mut completed = original.clone();
+                    completed.complete_prefix(count, &tables);
+                    assert_eq!(
+                        session.remaining_after_candidate(&candidate, &tables),
+                        completed.surface(),
+                        "style={style:?}, input={input:?}, stage={stage}, count={:?}",
+                        candidate.composing_count,
+                    );
+                    assert_eq!(session.composing(), &original);
+                }
+            }
+        }
+    }
 }
 
 #[test]

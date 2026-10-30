@@ -989,6 +989,10 @@ impl ConversionSession {
         candidate: &Candidate,
         tables: &InputTableRegistry,
     ) -> String {
+        if let ComposingCount::Surface(count) = candidate.composing_count {
+            let surface = self.composing.surface_graphemes();
+            return surface[count.min(surface.len())..].concat();
+        }
         let mut composing = self.composing.clone();
         composing.complete_prefix(candidate.composing_count.clone(), tables);
         composing.surface()

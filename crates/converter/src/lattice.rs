@@ -678,11 +678,15 @@ impl<'a> NormalConverter<'a> {
                 if let Some(next_input) = next_index.input() {
                     next_nodes.extend(input_nodes[next_input].iter().copied());
                 }
+                if next_nodes.is_empty() {
+                    continue;
+                }
+                let connection_costs = self
+                    .dictionary
+                    .connection_costs(usize::from(entry.right_id))?;
                 for next_node_index in next_nodes {
-                    let connection = self.dictionary.connection_cost(
-                        usize::from(entry.right_id),
-                        usize::from(nodes[next_node_index].entry.left_id),
-                    )?;
+                    let connection =
+                        connection_costs.get(usize::from(nodes[next_node_index].entry.left_id));
                     for path in &completed {
                         if modifiers.constraint.is_some_and(|constraint| {
                             if enforces_constraint(constraint, &nodes[next_node_index].entry) {

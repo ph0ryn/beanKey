@@ -76,6 +76,18 @@ pub struct DictionaryMatch {
     pub entries: Vec<DictionaryEntry>,
 }
 
+pub(crate) struct ConnectionCosts(Option<Arc<Vec<f32>>>);
+
+impl ConnectionCosts {
+    pub(crate) fn get(&self, latter: usize) -> f32 {
+        self.0
+            .as_ref()
+            .and_then(|line| line.get(latter))
+            .copied()
+            .unwrap_or(DEFAULT_CONNECTION_COST)
+    }
+}
+
 pub struct DictionaryStore {
     root: PathBuf,
     character_ids: CharacterIdMap,
@@ -171,15 +183,15 @@ impl DictionaryStore {
     }
 
     pub fn connection_cost(&self, former: usize, latter: usize) -> Result<f32, DictionaryError> {
+        Ok(self.connection_costs(former)?.get(latter))
+    }
+
+    pub(crate) fn connection_costs(&self, former: usize) -> Result<ConnectionCosts, DictionaryError> {
         if let Some(line) = self
             .lock(&self.connection_lines, "connection")?
             .get(&former)
         {
-            return Ok(line
-                .as_ref()
-                .and_then(|line| line.get(latter))
-                .copied()
-                .unwrap_or(DEFAULT_CONNECTION_COST));
+            return Ok(ConnectionCosts(line.clone()));
         }
 
         let path = self.root.join(format!("cb/{former}.binary"));
@@ -188,14 +200,9 @@ impl DictionaryStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(source) => return Err(DictionaryError::Io { path, source }),
         };
-        let value = line
-            .as_ref()
-            .and_then(|line| line.get(latter))
-            .copied()
-            .unwrap_or(DEFAULT_CONNECTION_COST);
         self.lock(&self.connection_lines, "connection")?
-            .insert(former, line);
-        Ok(value)
+            .insert(former, line.clone());
+        Ok(ConnectionCosts(line))
     }
 
     pub fn meaning_cost(&self, former: usize, latter: usize) -> Option<f32> {

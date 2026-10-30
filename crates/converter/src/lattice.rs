@@ -1315,32 +1315,46 @@ fn enforces_constraint(constraint: &PrefixConstraint, entry: &DictionaryEntry) -
         && !entry.metadata.contains(DictionaryMetadata::USER_DICTIONARY)
 }
 
-fn path_bytes(path: &Arc<RegisteredPath>, suffix: &str) -> Vec<u8> {
-    let mut paths = Vec::new();
+fn path_prefix_comparison(
+    path: &Arc<RegisteredPath>,
+    suffix: &str,
+    expected: &[u8],
+) -> (usize, bool) {
     let mut byte_count = suffix.len();
     let mut cursor = Some(path.as_ref());
     while let Some(current) = cursor {
         byte_count += current.entry.word.len();
-        paths.push(current);
         cursor = current.previous.as_deref();
     }
-    let mut bytes = Vec::with_capacity(byte_count);
-    for path in paths.into_iter().rev() {
-        bytes.extend_from_slice(path.entry.word.as_bytes());
+
+    // Visit chunks backwards at their forward byte offsets without joining them.
+    // Prefixes may end inside UTF-8, so all offsets and comparisons stay in bytes.
+    let mut end = byte_count;
+    let mut compare = |word: &[u8]| {
+        let start = end - word.len();
+        end = start;
+        let compared = word.len().min(expected.len().saturating_sub(start));
+        compared == 0 || word[..compared] == expected[start..start + compared]
+    };
+    if !compare(suffix.as_bytes()) {
+        return (byte_count, false);
     }
-    bytes.extend_from_slice(suffix.as_bytes());
-    bytes
+    cursor = Some(path.as_ref());
+    while let Some(current) = cursor {
+        if !compare(current.entry.word.as_bytes()) {
+            return (byte_count, false);
+        }
+        cursor = current.previous.as_deref();
+    }
+    (byte_count, true)
 }
 
 fn path_can_continue(path: &Arc<RegisteredPath>, constraint: &PrefixConstraint) -> bool {
-    constraint.can_continue(&path_bytes(path, ""))
+    path_and_word_can_continue(path, "", constraint)
 }
 
 fn path_matches_fixed_prefix(path: &Arc<RegisteredPath>, constraint: &PrefixConstraint) -> bool {
-    if constraint.fixed_prefix.is_none() {
-        return true;
-    }
-    bytes_match_fixed_prefix(&path_bytes(path, ""), constraint)
+    path_and_word_matches_fixed_prefix(path, "", constraint)
 }
 
 fn path_and_word_can_continue(
@@ -1348,7 +1362,8 @@ fn path_and_word_can_continue(
     word: &str,
     constraint: &PrefixConstraint,
 ) -> bool {
-    constraint.can_continue(&path_bytes(path, word))
+    let (byte_count, matches) = path_prefix_comparison(path, word, &constraint.bytes);
+    matches && (!constraint.has_eos || byte_count <= constraint.bytes.len())
 }
 
 fn path_and_word_matches_fixed_prefix(
@@ -1356,25 +1371,23 @@ fn path_and_word_matches_fixed_prefix(
     word: &str,
     constraint: &PrefixConstraint,
 ) -> bool {
-    if constraint.fixed_prefix.is_none() {
-        return true;
-    }
-    bytes_match_fixed_prefix(&path_bytes(path, word), constraint)
-}
-
-fn bytes_match_fixed_prefix(candidate: &[u8], constraint: &PrefixConstraint) -> bool {
     let Some(fixed_prefix) = constraint.fixed_prefix else {
         return true;
     };
     let Some(expected) = constraint.bytes.get(..fixed_prefix.byte_count) else {
         return false;
     };
-    let compared = candidate.len().min(fixed_prefix.byte_count);
-    expected.get(..compared) == candidate.get(..compared)
+    path_prefix_comparison(path, word, expected).1
 }
 
 fn path_satisfies(path: &Arc<RegisteredPath>, constraint: &PrefixConstraint) -> bool {
-    constraint.is_satisfied_by(&path_bytes(path, ""))
+    let (byte_count, matches) = path_prefix_comparison(path, "", &constraint.bytes);
+    matches
+        && if constraint.has_eos {
+            byte_count == constraint.bytes.len()
+        } else {
+            byte_count >= constraint.bytes.len()
+        }
 }
 
 fn katakana_score(value: &str) -> f32 {
@@ -1566,6 +1579,46 @@ mod tests {
         }
     }
 
+    // Allocating byte-slice reference predicates, independent of chunk comparison.
+    fn path_bytes(path: &Arc<RegisteredPath>, suffix: &str) -> Vec<u8> {
+        let mut words = Vec::new();
+        let mut cursor = Some(path.as_ref());
+        while let Some(current) = cursor {
+            words.push(current.entry.word.as_str());
+            cursor = current.previous.as_deref();
+        }
+        words.reverse();
+        words.push(suffix);
+        words.concat().into_bytes()
+    }
+
+    fn bytes_can_continue(candidate: &[u8], constraint: &PrefixConstraint) -> bool {
+        if constraint.has_eos {
+            candidate.len() <= constraint.bytes.len() && constraint.bytes.starts_with(candidate)
+        } else {
+            constraint.bytes.starts_with(candidate) || candidate.starts_with(&constraint.bytes)
+        }
+    }
+
+    fn bytes_satisfy(candidate: &[u8], constraint: &PrefixConstraint) -> bool {
+        if constraint.has_eos {
+            candidate == constraint.bytes
+        } else {
+            candidate.starts_with(&constraint.bytes)
+        }
+    }
+
+    fn bytes_match_fixed_prefix(candidate: &[u8], constraint: &PrefixConstraint) -> bool {
+        let Some(fixed_prefix) = constraint.fixed_prefix else {
+            return true;
+        };
+        let Some(expected) = constraint.bytes.get(..fixed_prefix.byte_count) else {
+            return false;
+        };
+        let compared = candidate.len().min(fixed_prefix.byte_count);
+        expected.get(..compared) == candidate.get(..compared)
+    }
+
     #[test]
     fn path_bytes_and_constraints_preserve_forward_words_and_suffixes() {
         for words in [
@@ -1605,11 +1658,11 @@ mod tests {
                         };
                         assert_eq!(
                             path_can_continue(&path, &constraint),
-                            constraint.can_continue(&expected)
+                            bytes_can_continue(&expected, &constraint)
                         );
                         assert_eq!(
                             path_satisfies(&path, &constraint),
-                            constraint.is_satisfied_by(&expected)
+                            bytes_satisfy(&expected, &constraint)
                         );
                         assert_eq!(
                             path_matches_fixed_prefix(&path, &constraint),
@@ -1617,7 +1670,7 @@ mod tests {
                         );
                         assert_eq!(
                             path_and_word_can_continue(&path, suffix, &constraint),
-                            constraint.can_continue(&combined)
+                            bytes_can_continue(&combined, &constraint)
                         );
                         assert_eq!(
                             path_and_word_matches_fixed_prefix(&path, suffix, &constraint),
@@ -1627,6 +1680,125 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ordinary_constraints_keep_memory_and_user_dictionary_exemptions() {
+        let mut combined = DictionaryMetadata::LEARNED;
+        combined.insert(DictionaryMetadata::USER_DICTIONARY);
+        for metadata in [
+            DictionaryMetadata::default(),
+            DictionaryMetadata::LEARNED,
+            DictionaryMetadata::USER_DICTIONARY,
+            combined,
+        ] {
+            let mut entry = entry("語", 0.0);
+            entry.metadata = metadata;
+            for ignore in [false, true] {
+                let constraint = PrefixConstraint {
+                    ignore_memory_and_user_dictionary: ignore,
+                    ..PrefixConstraint::default()
+                };
+                assert_eq!(
+                    enforces_constraint(&constraint, &entry),
+                    !ignore && metadata == DictionaryMetadata::default()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn path_constraints_match_concatenated_bytes_on_a_finite_domain() {
+        let words = ["", "a", "b", "日本", "か\u{3099}", "👨‍👩‍👧‍👦"];
+        let mut prefixes = vec![Vec::new()];
+        let mut level = vec![Vec::new()];
+        for _ in 0..4 {
+            level = level
+                .iter()
+                .flat_map(|prefix| {
+                    b"ab".iter().copied().map(move |byte| {
+                        let mut next = prefix.clone();
+                        next.push(byte);
+                        next
+                    })
+                })
+                .collect();
+            prefixes.extend(level.clone());
+        }
+        for count in 0..="日本".len() {
+            prefixes.push("日本".as_bytes()[..count].to_vec());
+        }
+        prefixes.push(vec![0, 255]);
+
+        let mut checked = 0;
+        for first in words {
+            for second in words {
+                for third in words {
+                    let mut path = None;
+                    for word in [first, second, third] {
+                        path = Some(Arc::new(RegisteredPath {
+                            entry: entry(word, 0.0),
+                            range: LatticeRange::Surface { from: 0, to: 1 },
+                            previous: path,
+                            total: 0.0,
+                        }));
+                    }
+                    let path = path.unwrap();
+                    let bytes = [first, second, third].concat().into_bytes();
+                    for suffix in words {
+                        let mut combined = bytes.clone();
+                        combined.extend_from_slice(suffix.as_bytes());
+                        for prefix in &prefixes {
+                            for has_eos in [false, true] {
+                                for fixed in [
+                                    None,
+                                    Some(0),
+                                    Some(1),
+                                    Some(prefix.len()),
+                                    Some(prefix.len() + 1),
+                                ] {
+                                    let constraint = PrefixConstraint {
+                                        bytes: prefix.clone(),
+                                        has_eos,
+                                        fixed_prefix: fixed.map(|byte_count| crate::FixedPrefix {
+                                            byte_count,
+                                            ruby_count: 0,
+                                        }),
+                                        ..PrefixConstraint::default()
+                                    };
+                                    assert_eq!(
+                                        path_can_continue(&path, &constraint),
+                                        bytes_can_continue(&bytes, &constraint)
+                                    );
+                                    assert_eq!(
+                                        path_satisfies(&path, &constraint),
+                                        bytes_satisfy(&bytes, &constraint)
+                                    );
+                                    assert_eq!(
+                                        path_matches_fixed_prefix(&path, &constraint),
+                                        bytes_match_fixed_prefix(&bytes, &constraint)
+                                    );
+                                    assert_eq!(
+                                        path_and_word_can_continue(&path, suffix, &constraint),
+                                        bytes_can_continue(&combined, &constraint)
+                                    );
+                                    assert_eq!(
+                                        path_and_word_matches_fixed_prefix(
+                                            &path,
+                                            suffix,
+                                            &constraint
+                                        ),
+                                        bytes_match_fixed_prefix(&combined, &constraint)
+                                    );
+                                    checked += 5;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 2_527_200);
     }
 
     #[test]

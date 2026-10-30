@@ -68,22 +68,6 @@ impl PrefixConstraint {
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty() && !self.has_eos
     }
-
-    pub(crate) fn can_continue(&self, candidate: &[u8]) -> bool {
-        if self.has_eos {
-            candidate.len() <= self.bytes.len() && self.bytes.starts_with(candidate)
-        } else {
-            self.bytes.starts_with(candidate) || candidate.starts_with(&self.bytes)
-        }
-    }
-
-    pub(crate) fn is_satisfied_by(&self, candidate: &[u8]) -> bool {
-        if self.has_eos {
-            candidate == self.bytes
-        } else {
-            candidate.starts_with(&self.bytes)
-        }
-    }
 }
 
 #[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]

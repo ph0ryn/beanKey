@@ -279,14 +279,14 @@ impl InputTable {
         let mut exact_key_count = 0;
 
         for (depth, expected) in mapping.key.iter().rev().enumerate() {
-            let current = if depth == 0 {
-                added.clone()
-            } else {
-                let index = buffer.len().checked_sub(depth)?;
-                InputPiece::Character(buffer[index].clone())
-            };
             match expected {
                 KeyElement::Any => {
+                    let current = if depth == 0 {
+                        added.clone()
+                    } else {
+                        let index = buffer.len().checked_sub(depth)?;
+                        InputPiece::Character(buffer[index].clone())
+                    };
                     if let Some(previous) = &resolved_wildcard {
                         if previous != &current {
                             return None;
@@ -297,7 +297,13 @@ impl InputTable {
                     wildcard_count += 1;
                 }
                 KeyElement::Piece(expected) => {
-                    if !piece_matches(expected, &current, &mut exact_key_count) {
+                    let matches = if depth == 0 {
+                        piece_matches(expected, added, &mut exact_key_count)
+                    } else {
+                        let index = buffer.len().checked_sub(depth)?;
+                        matches!(expected, InputPiece::Character(value) if value == &buffer[index])
+                    };
+                    if !matches {
                         return None;
                     }
                 }
@@ -428,21 +434,29 @@ mod tests {
     fn key_rule_beats_character_rule_at_equal_depth() {
         let shifted = InputPiece::Key {
             intention: Some("_".into()),
+            input: "physical key".into(),
+            modifiers: BTreeSet::from([InputModifier::Shift]),
+        };
+        let key_rule = InputPiece::Key {
+            intention: Some("unused rule intention".into()),
             input: "_".into(),
             modifiers: BTreeSet::from([InputModifier::Shift]),
         };
-        let table = InputTable::new([
+        let mut rules = vec![
             (
                 vec![KeyElement::Piece(InputPiece::character("_"))],
                 vec![ValueElement::Character("字".into())],
             ),
             (
-                vec![KeyElement::Piece(shifted.clone())],
+                vec![KeyElement::Piece(key_rule)],
                 vec![ValueElement::Character("鍵".into())],
             ),
-        ]);
-
-        assert_eq!(table.applied("", shifted), "鍵");
+        ];
+        for _ in 0..2 {
+            let table = InputTable::new(rules.clone());
+            assert_eq!(table.applied("", shifted.clone()), "鍵");
+            rules.reverse();
+        }
     }
 
     #[test]

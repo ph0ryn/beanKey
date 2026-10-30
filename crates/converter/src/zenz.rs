@@ -764,14 +764,7 @@ fn evaluate_candidate_tokens(
         }
 
         if request.request_rich_candidates && candidate_was_maximum {
-            let mut top_tokens: Vec<_> = evaluated.iter().copied().enumerate().collect();
-            top_tokens.sort_by(|left, right| {
-                right
-                    .1
-                    .total_cmp(&left.1)
-                    .then_with(|| left.0.cmp(&right.0))
-            });
-            for (token, logit) in top_tokens.into_iter().take(3) {
+            for (token, logit) in top_three_tokens(evaluated) {
                 if token == maximum_token {
                     continue;
                 }
@@ -975,6 +968,25 @@ fn learning_priority(ruby: &str) -> f32 {
         5..=15 => (count * 2) as f32,
         _ => 30.0,
     }
+}
+
+fn top_three_tokens(logits: &[f32]) -> impl Iterator<Item = (usize, f32)> {
+    let mut top: [Option<(usize, f32)>; 3] = [None; 3];
+    for (token, logit) in logits.iter().copied().enumerate() {
+        let Some(position) = top.iter().position(|entry| {
+            entry.is_none_or(|(other_token, other_logit)| {
+                other_logit
+                    .total_cmp(&logit)
+                    .then_with(|| token.cmp(&other_token))
+                    .is_lt()
+            })
+        }) else {
+            continue;
+        };
+        top.copy_within(position..2, position + 1);
+        top[position] = Some((token, logit));
+    }
+    top.into_iter().flatten()
 }
 
 fn strict_argmax(logits: &[f32]) -> usize {
@@ -1277,6 +1289,281 @@ mod tests {
             },
         )
         .unwrap()
+    }
+
+    struct RichCandidatesModel {
+        candidate_tokens: Vec<i32>,
+        rows: Vec<Vec<f32>>,
+        piece_tokens: Vec<i32>,
+        failing_piece: Option<i32>,
+    }
+
+    impl ZenzLanguageModel for RichCandidatesModel {
+        fn vocabulary_size(&self) -> usize {
+            self.rows[0].len()
+        }
+
+        fn eos_token(&self) -> i32 {
+            -1
+        }
+
+        fn tokenize(
+            &mut self,
+            _text: &str,
+            add_special: bool,
+        ) -> Result<Vec<i32>, ZenzInferenceError> {
+            Ok(if add_special {
+                vec![0]
+            } else {
+                self.candidate_tokens.clone()
+            })
+        }
+
+        fn token_to_piece(&mut self, token: i32) -> Result<Vec<u8>, ZenzInferenceError> {
+            self.piece_tokens.push(token);
+            if self.failing_piece == Some(token) {
+                return Err(ZenzInferenceError::Message(format!("piece {token}")));
+            }
+            Ok(token.to_string().into_bytes())
+        }
+
+        fn next_logits(&mut self, tokens: &[i32]) -> Result<Vec<f32>, ZenzInferenceError> {
+            Ok(self.rows[tokens.len() - 1].clone())
+        }
+    }
+
+    fn evaluate_rich_candidates(
+        model: &mut RichCandidatesModel,
+    ) -> Result<CandidateEvaluation, ZenzInferenceError> {
+        ZenzEvaluator::default().evaluate(
+            model,
+            ZenzEvaluationRequest {
+                input: "エービー",
+                input_cursor_position: None,
+                candidate: &evaluation_candidate(),
+                request_rich_candidates: true,
+                prefix_constraint: &PrefixConstraint::default(),
+                personalization: None,
+                version: &ZenzVersionConfig::default(),
+            },
+        )
+    }
+
+    fn assert_rich_pass_bits(
+        result: CandidateEvaluation,
+        expected_score: f32,
+        expected_alternatives: Vec<AlternativeConstraint>,
+    ) {
+        let CandidateEvaluation::Pass {
+            score,
+            alternatives,
+        } = result
+        else {
+            panic!("expected a passing evaluation, got {result:?}");
+        };
+        assert_eq!(score.to_bits(), expected_score.to_bits());
+        assert_eq!(alternatives.len(), expected_alternatives.len());
+        for (actual, expected) in alternatives.iter().zip(expected_alternatives) {
+            assert_eq!(actual.bytes, expected.bytes);
+            assert_eq!(
+                actual.probability_ratio.to_bits(),
+                expected.probability_ratio.to_bits()
+            );
+        }
+    }
+
+    fn assert_top_three_matches_sort(logits: &[f32]) {
+        let mut expected: Vec<_> = logits.iter().copied().enumerate().collect();
+        expected.sort_by(|left, right| {
+            right
+                .1
+                .total_cmp(&left.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        let expected: Vec<_> = expected
+            .into_iter()
+            .take(3)
+            .map(|(token, logit)| (token, logit.to_bits()))
+            .collect();
+        let actual: Vec<_> = top_three_tokens(logits)
+            .map(|(token, logit)| (token, logit.to_bits()))
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn top_three_tokens_match_full_sort_for_special_float_combinations() {
+        let values = [
+            0xffc0_0002,
+            0xffc0_0001,
+            0xff80_0001,
+            0xff80_0000,
+            0xbf80_0000,
+            0x8000_0000,
+            0x0000_0000,
+            0x3f80_0000,
+            0x7f80_0000,
+            0x7f80_0001,
+            0x7fc0_0001,
+            0x7fc0_0002,
+        ];
+        for length in 0..=5 {
+            for mut combination in 0..values.len().pow(length) {
+                let logits: Vec<_> = (0..length)
+                    .map(|_| {
+                        let bits = values[combination % values.len()];
+                        combination /= values.len();
+                        f32::from_bits(bits)
+                    })
+                    .collect();
+                assert_top_three_matches_sort(&logits);
+            }
+        }
+    }
+
+    #[test]
+    fn top_three_tokens_match_full_sort_for_long_arbitrary_bit_rows() {
+        let mut state = 0x1234_5678_u32;
+        for length in [0, 1, 2, 3, 4, 31, 256, 1024] {
+            let mut logits: Vec<_> = (0..length)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    f32::from_bits(state)
+                })
+                .collect();
+            assert_top_three_matches_sort(&logits);
+            logits.sort_by(f32::total_cmp);
+            assert_top_three_matches_sort(&logits);
+            logits.reverse();
+            assert_top_three_matches_sort(&logits);
+        }
+    }
+
+    #[test]
+    fn rich_candidates_keep_token_id_ties_and_only_decode_the_top_three() {
+        let mut model = RichCandidatesModel {
+            candidate_tokens: vec![4],
+            rows: vec![vec![0.0, 3.0, 3.0, -1.0, 4.0, 3.0]],
+            piece_tokens: Vec::new(),
+            failing_piece: None,
+        };
+        let result = evaluate_rich_candidates(&mut model).unwrap();
+        assert_rich_pass_bits(
+            result,
+            4.0,
+            [b"1", b"2"]
+                .into_iter()
+                .map(|bytes| AlternativeConstraint {
+                    probability_ratio: (-1.0_f32).exp(),
+                    bytes: bytes.to_vec(),
+                })
+                .collect(),
+        );
+        assert_eq!(model.piece_tokens, [1, 2, 4]);
+    }
+
+    #[test]
+    fn rich_candidates_keep_prefix_order_and_the_global_five_alternative_limit() {
+        let mut model = RichCandidatesModel {
+            candidate_tokens: vec![3, 3, 3],
+            rows: vec![vec![1.0, 1.0, 1.0, 2.0]; 3],
+            piece_tokens: Vec::new(),
+            failing_piece: None,
+        };
+        assert_rich_pass_bits(
+            evaluate_rich_candidates(&mut model).unwrap(),
+            6.0,
+            ["0", "1", "30", "31", "330"]
+                .into_iter()
+                .map(|bytes| AlternativeConstraint {
+                    probability_ratio: (-1.0_f32).exp(),
+                    bytes: bytes.as_bytes().to_vec(),
+                })
+                .collect(),
+        );
+    }
+
+    #[test]
+    fn rich_candidates_preserve_strict_argmax_for_signed_zero_and_small_vocabularies() {
+        for (row, selected) in [
+            (vec![3.0_f32], vec![]),
+            (vec![3.0, 2.0], vec![1]),
+            (vec![-0.0, 0.0, 0.0, -1.0], vec![1, 2]),
+        ] {
+            let expected_score = 0.0 + row[0];
+            let expected_alternatives = selected
+                .iter()
+                .map(|&token| AlternativeConstraint {
+                    probability_ratio: (row[token as usize] - row[0]).exp(),
+                    bytes: token.to_string().into_bytes(),
+                })
+                .collect();
+            let mut model = RichCandidatesModel {
+                candidate_tokens: vec![0],
+                rows: vec![row],
+                piece_tokens: Vec::new(),
+                failing_piece: None,
+            };
+            assert_rich_pass_bits(
+                evaluate_rich_candidates(&mut model).unwrap(),
+                expected_score,
+                expected_alternatives,
+            );
+            let mut expected_pieces = selected;
+            expected_pieces.push(0);
+            assert_eq!(model.piece_tokens, expected_pieces);
+        }
+    }
+
+    #[test]
+    fn rich_candidates_preserve_nan_bits_and_do_not_assume_argmax_is_in_the_top_three() {
+        let nan = f32::from_bits(0x7fc0_0001);
+        let larger_nan = f32::from_bits(0x7fc0_0002);
+        for (row, selected) in [
+            (vec![2.0, nan, larger_nan, larger_nan, -nan], [2, 3, 1]),
+            (vec![-nan, -0.0, 0.0, f32::INFINITY, nan], [4, 3, 2]),
+        ] {
+            let expected_score = 0.0 + row[0];
+            let mut expected_alternatives: Vec<_> = selected
+                .iter()
+                .map(|&token| AlternativeConstraint {
+                    probability_ratio: (row[token as usize] - row[0]).exp(),
+                    bytes: token.to_string().into_bytes(),
+                })
+                .collect();
+            expected_alternatives
+                .sort_by(|left, right| right.probability_ratio.total_cmp(&left.probability_ratio));
+            let mut model = RichCandidatesModel {
+                candidate_tokens: vec![0],
+                rows: vec![row],
+                piece_tokens: Vec::new(),
+                failing_piece: None,
+            };
+            assert_rich_pass_bits(
+                evaluate_rich_candidates(&mut model).unwrap(),
+                expected_score,
+                expected_alternatives,
+            );
+            assert_eq!(
+                model.piece_tokens,
+                [selected[0], selected[1], selected[2], 0]
+            );
+        }
+    }
+
+    #[test]
+    fn rich_candidates_return_the_first_selected_piece_error() {
+        let mut model = RichCandidatesModel {
+            candidate_tokens: vec![3],
+            rows: vec![vec![1.0, 2.0, 0.0, 3.0]],
+            piece_tokens: Vec::new(),
+            failing_piece: Some(1),
+        };
+        assert_eq!(
+            evaluate_rich_candidates(&mut model),
+            Err(ZenzInferenceError::Message("piece 1".into()))
+        );
+        assert_eq!(model.piece_tokens, [1]);
     }
 
     #[test]

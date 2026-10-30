@@ -186,7 +186,10 @@ impl DictionaryStore {
         Ok(self.connection_costs(former)?.get(latter))
     }
 
-    pub(crate) fn connection_costs(&self, former: usize) -> Result<ConnectionCosts, DictionaryError> {
+    pub(crate) fn connection_costs(
+        &self,
+        former: usize,
+    ) -> Result<ConnectionCosts, DictionaryError> {
         if let Some(line) = self
             .lock(&self.connection_lines, "connection")?
             .get(&former)

@@ -1315,29 +1315,32 @@ fn enforces_constraint(constraint: &PrefixConstraint, entry: &DictionaryEntry) -
         && !entry.metadata.contains(DictionaryMetadata::USER_DICTIONARY)
 }
 
-fn path_bytes(path: &Arc<RegisteredPath>) -> Vec<u8> {
+fn path_bytes(path: &Arc<RegisteredPath>, suffix: &str) -> Vec<u8> {
     let mut paths = Vec::new();
-    let mut cursor = Some(Arc::clone(path));
+    let mut byte_count = suffix.len();
+    let mut cursor = Some(path.as_ref());
     while let Some(current) = cursor {
-        paths.push(Arc::clone(&current));
-        cursor = current.previous.clone();
+        byte_count += current.entry.word.len();
+        paths.push(current);
+        cursor = current.previous.as_deref();
     }
-    paths.reverse();
-    paths
-        .iter()
-        .flat_map(|path| path.entry.word.bytes())
-        .collect()
+    let mut bytes = Vec::with_capacity(byte_count);
+    for path in paths.into_iter().rev() {
+        bytes.extend_from_slice(path.entry.word.as_bytes());
+    }
+    bytes.extend_from_slice(suffix.as_bytes());
+    bytes
 }
 
 fn path_can_continue(path: &Arc<RegisteredPath>, constraint: &PrefixConstraint) -> bool {
-    constraint.can_continue(&path_bytes(path))
+    constraint.can_continue(&path_bytes(path, ""))
 }
 
 fn path_matches_fixed_prefix(path: &Arc<RegisteredPath>, constraint: &PrefixConstraint) -> bool {
     if constraint.fixed_prefix.is_none() {
         return true;
     }
-    bytes_match_fixed_prefix(&path_bytes(path), constraint)
+    bytes_match_fixed_prefix(&path_bytes(path, ""), constraint)
 }
 
 fn path_and_word_can_continue(
@@ -1345,9 +1348,7 @@ fn path_and_word_can_continue(
     word: &str,
     constraint: &PrefixConstraint,
 ) -> bool {
-    let mut bytes = path_bytes(path);
-    bytes.extend_from_slice(word.as_bytes());
-    constraint.can_continue(&bytes)
+    constraint.can_continue(&path_bytes(path, word))
 }
 
 fn path_and_word_matches_fixed_prefix(
@@ -1358,9 +1359,7 @@ fn path_and_word_matches_fixed_prefix(
     if constraint.fixed_prefix.is_none() {
         return true;
     }
-    let mut bytes = path_bytes(path);
-    bytes.extend_from_slice(word.as_bytes());
-    bytes_match_fixed_prefix(&bytes, constraint)
+    bytes_match_fixed_prefix(&path_bytes(path, word), constraint)
 }
 
 fn bytes_match_fixed_prefix(candidate: &[u8], constraint: &PrefixConstraint) -> bool {
@@ -1375,7 +1374,7 @@ fn bytes_match_fixed_prefix(candidate: &[u8], constraint: &PrefixConstraint) -> 
 }
 
 fn path_satisfies(path: &Arc<RegisteredPath>, constraint: &PrefixConstraint) -> bool {
-    constraint.is_satisfied_by(&path_bytes(path))
+    constraint.is_satisfied_by(&path_bytes(path, ""))
 }
 
 fn katakana_score(value: &str) -> f32 {
@@ -1564,6 +1563,69 @@ mod tests {
             base_value: value,
             adjustment: 0.0,
             metadata: Default::default(),
+        }
+    }
+
+    #[test]
+    fn path_bytes_and_constraints_preserve_forward_words_and_suffixes() {
+        for words in [
+            vec![""],
+            vec!["", ""],
+            vec!["a"],
+            vec!["", "a", "", "か\u{3099}", "👨‍👩‍👧‍👦", "z", ""],
+            vec!["日本", "語", "の", "入力", "", "を", "続ける"],
+        ] {
+            let mut path = None;
+            for word in &words {
+                path = Some(Arc::new(RegisteredPath {
+                    entry: entry(word, 0.0),
+                    range: LatticeRange::Surface { from: 0, to: 1 },
+                    previous: path,
+                    total: 0.0,
+                }));
+            }
+            let path = path.unwrap();
+            let expected = words.concat().into_bytes();
+            assert_eq!(path_bytes(&path, ""), expected);
+            for suffix in ["", "x", "きゃ", "👨‍👩‍👧‍👦"] {
+                let mut combined = expected.clone();
+                combined.extend_from_slice(suffix.as_bytes());
+                assert_eq!(path_bytes(&path, suffix), combined);
+                for count in 0..=combined.len() + 1 {
+                    let bytes = combined[..count.min(combined.len())].to_vec();
+                    for has_eos in [false, true] {
+                        let constraint = PrefixConstraint {
+                            bytes: bytes.clone(),
+                            has_eos,
+                            fixed_prefix: Some(crate::FixedPrefix {
+                                byte_count: count,
+                                ruby_count: 0,
+                            }),
+                            ..PrefixConstraint::default()
+                        };
+                        assert_eq!(
+                            path_can_continue(&path, &constraint),
+                            constraint.can_continue(&expected)
+                        );
+                        assert_eq!(
+                            path_satisfies(&path, &constraint),
+                            constraint.is_satisfied_by(&expected)
+                        );
+                        assert_eq!(
+                            path_matches_fixed_prefix(&path, &constraint),
+                            bytes_match_fixed_prefix(&expected, &constraint)
+                        );
+                        assert_eq!(
+                            path_and_word_can_continue(&path, suffix, &constraint),
+                            constraint.can_continue(&combined)
+                        );
+                        assert_eq!(
+                            path_and_word_matches_fixed_prefix(&path, suffix, &constraint),
+                            bytes_match_fixed_prefix(&combined, &constraint)
+                        );
+                    }
+                }
+            }
         }
     }
 

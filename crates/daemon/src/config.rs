@@ -9,6 +9,11 @@ use serde::Deserialize;
 const EXPECTED_CONTEXT_SIZE: usize = 512;
 const EXPECTED_BATCH_SIZE: usize = 512;
 const EXPECTED_MICRO_BATCH_SIZE: usize = 64;
+const MAX_CONVERSION_N_BEST: usize = 100;
+const MAX_LM_TYPO_N_BEST: usize = 64;
+const MAX_LM_TYPO_BEAM_SIZE: usize = 256;
+const MAX_LM_TYPO_TOP_K: usize = 256;
+const MAX_LM_TYPO_STEPS: usize = 128;
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
@@ -242,23 +247,34 @@ impl Default for InferenceConfig {
 
 #[derive(Debug)]
 pub enum DaemonConfigError {
-    Read(std::io::Error),
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     Parse(toml::de::Error),
     InvalidConversionCandidateCount,
     InvalidDefaultInputTable,
     InvalidPersonalizationAlpha,
-    InvalidLmTypoConfiguration,
+    InvalidValue {
+        field: &'static str,
+        reason: &'static str,
+    },
     UnsupportedInferenceProfile(InferenceConfig),
 }
 
 impl fmt::Display for DaemonConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Read(error) => write!(formatter, "could not read daemon configuration: {error}"),
+            Self::Read { path, source } => write!(
+                formatter,
+                "could not read daemon configuration at {}: {source}",
+                path.display()
+            ),
             Self::Parse(error) => write!(formatter, "invalid daemon configuration: {error}"),
-            Self::InvalidConversionCandidateCount => {
-                write!(formatter, "conversion.n_best must be greater than zero")
-            }
+            Self::InvalidConversionCandidateCount => write!(
+                formatter,
+                "conversion.n_best must be between 1 and {MAX_CONVERSION_N_BEST}"
+            ),
             Self::InvalidDefaultInputTable => {
                 write!(formatter, "conversion.custom_input_table is not registered")
             }
@@ -268,9 +284,7 @@ impl fmt::Display for DaemonConfigError {
                     "zenz.personalization.alpha must be finite and nonnegative"
                 )
             }
-            Self::InvalidLmTypoConfiguration => {
-                write!(formatter, "lm_typo configuration is invalid or incomplete")
-            }
+            Self::InvalidValue { field, reason } => write!(formatter, "{field} {reason}"),
             Self::UnsupportedInferenceProfile(profile) => write!(
                 formatter,
                 "unsupported inference profile: context={}, batch={}, microbatch={}, flash_attention={}",
@@ -286,12 +300,12 @@ impl fmt::Display for DaemonConfigError {
 impl Error for DaemonConfigError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Read(error) => Some(error),
+            Self::Read { source, .. } => Some(source),
             Self::Parse(error) => Some(error),
             Self::InvalidConversionCandidateCount
             | Self::InvalidDefaultInputTable
             | Self::InvalidPersonalizationAlpha
-            | Self::InvalidLmTypoConfiguration
+            | Self::InvalidValue { .. }
             | Self::UnsupportedInferenceProfile(_) => None,
         }
     }
@@ -299,7 +313,11 @@ impl Error for DaemonConfigError {
 
 impl DaemonConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, DaemonConfigError> {
-        let source = fs::read_to_string(path).map_err(DaemonConfigError::Read)?;
+        let path = path.as_ref();
+        let source = fs::read_to_string(path).map_err(|source| DaemonConfigError::Read {
+            path: path.to_path_buf(),
+            source,
+        })?;
         Self::parse(&source)
     }
 
@@ -319,7 +337,7 @@ impl DaemonConfig {
                 self.inference.clone(),
             ));
         }
-        if self.conversion.n_best == 0 {
+        if !(1..=MAX_CONVERSION_N_BEST).contains(&self.conversion.n_best) {
             return Err(DaemonConfigError::InvalidConversionCandidateCount);
         }
         if self.conversion.input_style == InputStyleConfig::Custom
@@ -331,6 +349,12 @@ impl DaemonConfig {
         {
             return Err(DaemonConfigError::InvalidDefaultInputTable);
         }
+        if self.learning.max_count == 0 && self.learning.mode != LearningModeConfig::Nothing {
+            return Err(DaemonConfigError::InvalidValue {
+                field: "learning.max_count",
+                reason: "must be greater than zero unless learning.mode is \"nothing\"",
+            });
+        }
         if self
             .zenz
             .personalization
@@ -339,24 +363,63 @@ impl DaemonConfig {
         {
             return Err(DaemonConfigError::InvalidPersonalizationAlpha);
         }
+        self.validate_lm_typo()
+    }
+
+    fn validate_lm_typo(&self) -> Result<(), DaemonConfigError> {
         let typo = &self.lm_typo;
-        let invalid_typo = typo.enabled
-            && (typo.beam_size == 0
-                || typo.top_k == 0
-                || typo.n_best == 0
-                || [
-                    typo.substitution_cost,
-                    typo.deletion_cost,
-                    typo.transposition_cost,
-                ]
-                .into_iter()
-                .any(|cost| !cost.is_finite() || cost < 0.0)
-                || typo
-                    .ngram
-                    .as_ref()
-                    .is_some_and(|ngram| ngram.n < 2 || !ngram.discount.is_finite()));
-        if invalid_typo {
-            return Err(DaemonConfigError::InvalidLmTypoConfiguration);
+        if !(1..=MAX_LM_TYPO_BEAM_SIZE).contains(&typo.beam_size) {
+            return Err(DaemonConfigError::InvalidValue {
+                field: "lm_typo.beam_size",
+                reason: "must be between 1 and 256",
+            });
+        }
+        if !(1..=MAX_LM_TYPO_TOP_K).contains(&typo.top_k) {
+            return Err(DaemonConfigError::InvalidValue {
+                field: "lm_typo.top_k",
+                reason: "must be between 1 and 256",
+            });
+        }
+        if !(1..=MAX_LM_TYPO_N_BEST).contains(&typo.n_best) {
+            return Err(DaemonConfigError::InvalidValue {
+                field: "lm_typo.n_best",
+                reason: "must be between 1 and 64",
+            });
+        }
+        if typo
+            .max_steps
+            .is_some_and(|steps| steps > MAX_LM_TYPO_STEPS)
+        {
+            return Err(DaemonConfigError::InvalidValue {
+                field: "lm_typo.max_steps",
+                reason: "must not exceed 128",
+            });
+        }
+        for (field, cost) in [
+            ("lm_typo.substitution_cost", typo.substitution_cost),
+            ("lm_typo.deletion_cost", typo.deletion_cost),
+            ("lm_typo.transposition_cost", typo.transposition_cost),
+        ] {
+            if !cost.is_finite() || cost < 0.0 {
+                return Err(DaemonConfigError::InvalidValue {
+                    field,
+                    reason: "must be finite and nonnegative",
+                });
+            }
+        }
+        if let Some(ngram) = &typo.ngram {
+            if ngram.n < 2 {
+                return Err(DaemonConfigError::InvalidValue {
+                    field: "lm_typo.ngram.n",
+                    reason: "must be at least 2",
+                });
+            }
+            if !ngram.discount.is_finite() || !(0.0..1.0).contains(&ngram.discount) {
+                return Err(DaemonConfigError::InvalidValue {
+                    field: "lm_typo.ngram.discount",
+                    reason: "must be finite and in [0.0, 1.0)",
+                });
+            }
         }
         Ok(())
     }

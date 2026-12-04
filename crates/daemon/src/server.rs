@@ -92,18 +92,15 @@ impl RuntimeEndpoint {
         } = reservation;
 
         let listener = UnixListener::bind(&socket_path).map_err(ServerError::Socket)?;
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
-            .map_err(ServerError::Socket)?;
-        let metadata = fs::symlink_metadata(&socket_path).map_err(ServerError::Socket)?;
-        if !metadata.file_type().is_socket()
-            || metadata.uid() != uid
-            || metadata.mode() & 0o777 != 0o600
-        {
-            return Err(ServerError::UnsafeSocket);
-        }
-        listener
-            .set_nonblocking(true)
-            .map_err(ServerError::Socket)?;
+        let metadata = match configure_socket(&listener, &socket_path, uid) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                // The listener already published the socket, so remove the
+                // half-configured entry instead of leaving a stale path behind.
+                let _ = fs::remove_file(&socket_path);
+                return Err(error);
+            }
+        };
         Ok(Self {
             listener,
             socket_path,
@@ -113,6 +110,26 @@ impl RuntimeEndpoint {
             _lock: lock,
         })
     }
+}
+
+fn configure_socket(
+    listener: &UnixListener,
+    socket_path: &Path,
+    uid: u32,
+) -> Result<fs::Metadata, ServerError> {
+    fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600))
+        .map_err(ServerError::Socket)?;
+    let metadata = fs::symlink_metadata(socket_path).map_err(ServerError::Socket)?;
+    if !metadata.file_type().is_socket()
+        || metadata.uid() != uid
+        || metadata.mode() & 0o777 != 0o600
+    {
+        return Err(ServerError::UnsafeSocket);
+    }
+    listener
+        .set_nonblocking(true)
+        .map_err(ServerError::Socket)?;
+    Ok(metadata)
 }
 
 impl Drop for RuntimeEndpoint {
@@ -193,18 +210,28 @@ impl DaemonServer {
     }
 
     pub fn run(self) -> Result<(), ServerError> {
+        // A previous run in this process must not leave the accept loop disabled.
+        TERMINATING.store(false, Ordering::Release);
         install_signal_handlers();
         let active_clients = Arc::new(AtomicUsize::new(0));
         let mut accepted_client = false;
         let mut workers = Vec::new();
 
         while !TERMINATING.load(Ordering::Acquire) {
-            reap_workers(&mut workers)?;
+            reap_workers(&mut workers);
             match self.endpoint.listener.accept() {
                 Ok((stream, _)) => {
-                    stream.set_nonblocking(false).map_err(ServerError::Socket)?;
-                    if peer_uid(&stream)? != self.uid {
+                    if let Err(error) = stream.set_nonblocking(false) {
+                        eprintln!("beankey-daemon: could not prepare a client connection: {error}");
                         continue;
+                    }
+                    match peer_uid(&stream) {
+                        Ok(uid) if uid == self.uid => {}
+                        Ok(_) => continue,
+                        Err(error) => {
+                            eprintln!("beankey-daemon: could not verify a client peer: {error}");
+                            continue;
+                        }
                     }
                     accepted_client = true;
                     active_clients.fetch_add(1, Ordering::AcqRel);
@@ -214,6 +241,19 @@ impl DaemonServer {
                         let _active_client = ActiveClient(clients);
                         serve_connection(stream, engine);
                     }));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    // A signal or a client that vanished before being accepted
+                    // must not stop the daemon.
+                }
+                Err(error) if is_descriptor_exhaustion(&error) => {
+                    eprintln!("beankey-daemon: accept failed; retrying: {error}");
+                    thread::sleep(Duration::from_millis(100));
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if accepted_client && active_clients.load(Ordering::Acquire) == 0 {
@@ -232,6 +272,10 @@ impl DaemonServer {
     }
 }
 
+fn is_descriptor_exhaustion(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(code) if code == libc::EMFILE || code == libc::ENFILE)
+}
+
 struct ActiveClient(Arc<AtomicUsize>);
 
 impl Drop for ActiveClient {
@@ -240,19 +284,19 @@ impl Drop for ActiveClient {
     }
 }
 
-fn reap_workers(workers: &mut Vec<thread::JoinHandle<()>>) -> Result<(), ServerError> {
+fn reap_workers(workers: &mut Vec<thread::JoinHandle<()>>) {
     let mut index = 0;
     while index < workers.len() {
         if workers[index].is_finished() {
-            workers
-                .swap_remove(index)
-                .join()
-                .map_err(|_| ServerError::WorkerPanicked)?;
+            if workers.swap_remove(index).join().is_err() {
+                // One broken connection must not orphan the live clients that
+                // this accept loop is still serving.
+                eprintln!("beankey-daemon: a connection worker panicked; continuing");
+            }
         } else {
             index += 1;
         }
     }
-    Ok(())
 }
 
 fn prepare_runtime_directory(path: &Path, uid: u32) -> Result<File, ServerError> {
@@ -349,6 +393,9 @@ fn serve_connection(mut stream: UnixStream, mut engine: Engine) {
     if stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .is_err()
+        || stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .is_err()
     {
         return;
     }
@@ -465,22 +512,37 @@ extern "C" fn request_termination(_signal: libc::c_int) {
 }
 
 fn install_signal_handlers() {
-    // SAFETY: The handler only performs a lock-free atomic store, and this is a standalone process.
+    // SAFETY: The handler only performs a lock-free atomic store, and this is a
+    // standalone process that installs the handlers once on its main thread.
     unsafe {
-        libc::signal(
-            libc::SIGTERM,
-            request_termination as *const () as libc::sighandler_t,
-        );
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = request_termination as *const () as libc::sighandler_t;
+        libc::sigemptyset(&raw mut action.sa_mask);
+        action.sa_flags = 0;
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            libc::sigaction(signal, &raw const action, std::ptr::null_mut());
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::os::unix::net::UnixListener;
+    use std::sync::Mutex;
 
     use tempfile::TempDir;
 
     use super::*;
+
+    /// `TERMINATING` is process-wide, so tests that observe or change it must
+    /// not overlap with each other.
+    static SERVER_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    fn server_state_lock() -> std::sync::MutexGuard<'static, ()> {
+        SERVER_STATE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     fn dictionary_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -571,6 +633,7 @@ mod tests {
 
     #[test]
     fn blocked_model_does_not_lock_other_connections_and_keeps_request_order() {
+        let _lock = server_state_lock();
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let active = Arc::new(AtomicUsize::new(0));
@@ -678,6 +741,7 @@ mod tests {
 
     #[test]
     fn releases_the_connection_engine_when_the_response_cannot_be_written() {
+        let _lock = server_state_lock();
         let drops = Arc::new(AtomicUsize::new(0));
         let (entered, _) = std::sync::mpsc::channel();
         let (_, release) = std::sync::mpsc::channel();
@@ -714,6 +778,7 @@ mod tests {
 
     #[test]
     fn malformed_frame_closes_only_its_connection() {
+        let _lock = server_state_lock();
         use std::io::{Read, Write};
 
         let template = Engine::open(dictionary_root()).unwrap();
@@ -748,6 +813,67 @@ mod tests {
         assert_state(&mut healthy, 2);
         drop(healthy);
         healthy_worker.join().unwrap();
+    }
+
+    #[test]
+    fn reaps_a_panicked_worker_and_keeps_serving_later_clients() {
+        let _lock = server_state_lock();
+        let template = Engine::open(dictionary_root()).unwrap();
+        let panicked = thread::spawn(|| panic!("synthetic connection worker panic"));
+        while !panicked.is_finished() {
+            thread::yield_now();
+        }
+        let mut workers = vec![panicked];
+        reap_workers(&mut workers);
+        assert!(workers.is_empty());
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let worker = thread::spawn(move || serve_connection(server, template.for_connection()));
+        write_envelope(&mut client, &start_request(1)).unwrap();
+        assert_state(&mut client, 1);
+        drop(client);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn sigint_stops_the_accept_loop_after_resetting_the_terminating_flag() {
+        let _lock = server_state_lock();
+        // A stale flag from an earlier run in this process must not skip the loop.
+        TERMINATING.store(true, Ordering::Release);
+        let root = TempDir::new().unwrap();
+        let socket = root.path().join("beankey/daemon.sock");
+        let server = DaemonServer::bind(
+            Engine::open(dictionary_root()).unwrap(),
+            root.path(),
+            "beankey/daemon.sock",
+        )
+        .unwrap();
+        let (done, stopped) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            done.send(server.run()).unwrap();
+        });
+        let mut client = UnixStream::connect(&socket).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write_envelope(&mut client, &start_request(1)).unwrap();
+        assert_state(&mut client, 1);
+
+        // SAFETY: the installed handler only performs a lock-free atomic store.
+        unsafe {
+            libc::raise(libc::SIGINT);
+        }
+        let result = stopped
+            .recv_timeout(Duration::from_secs(10))
+            .expect("SIGINT did not stop the daemon");
+        assert!(result.is_ok());
+        worker.join().unwrap();
+        assert!(TERMINATING.load(Ordering::Acquire));
+        assert!(!socket.exists());
+        TERMINATING.store(false, Ordering::Release);
     }
 
     #[test]

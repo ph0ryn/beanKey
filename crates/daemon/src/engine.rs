@@ -1562,7 +1562,19 @@ impl Engine {
         if !session.conversion.composing().is_empty() {
             session.segment_surface_count = None;
             session.input_mode = remainder_mode;
-            self.request_candidates_with_context(session, true, Some(&left_context))?;
+            if let Err((code, message)) =
+                self.request_candidates_with_context(session, true, Some(&left_context))
+            {
+                // The selection is already committed and learned. Losing it
+                // because the remainder could not be converted would discard
+                // text the application must receive, so drop the remainder
+                // state and report the commit with a clean session instead.
+                eprintln!(
+                    "beankey-daemon: remainder conversion after commit failed ({code:?}): {message}"
+                );
+                session.reset();
+                return Ok(make_state(session, true, commit, true));
+            }
         } else {
             session.input_mode = InputMode::None;
         }
@@ -3556,6 +3568,118 @@ mod tests {
         assert!(!learning_directory.path().join("memory.louds").exists());
         engine.handle(envelope(4, Payload::EndSession(protocol::EndSession {})));
         assert!(learning_directory.path().join("memory.louds").exists());
+    }
+
+    struct FailingRemainderModel {
+        failure: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl ZenzLanguageModel for FailingRemainderModel {
+        fn vocabulary_size(&self) -> usize {
+            5
+        }
+        fn eos_token(&self) -> i32 {
+            2
+        }
+        fn tokenize(
+            &mut self,
+            text: &str,
+            add_special: bool,
+        ) -> Result<Vec<i32>, ZenzInferenceError> {
+            Ok(if add_special {
+                vec![1]
+            } else if text == "箸" {
+                vec![4]
+            } else {
+                vec![3]
+            })
+        }
+        fn token_to_piece(&mut self, token: i32) -> Result<Vec<u8>, ZenzInferenceError> {
+            Ok(if token == 4 {
+                "箸".as_bytes().to_vec()
+            } else {
+                b"x".to_vec()
+            })
+        }
+        fn next_logits(&mut self, _tokens: &[i32]) -> Result<Vec<f32>, ZenzInferenceError> {
+            if self.failure.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ZenzInferenceError::Message(
+                    "synthetic remainder failure".into(),
+                ));
+            }
+            Ok(vec![0.0, 0.0, 0.0, 1.0, 10.0])
+        }
+    }
+
+    #[test]
+    fn keeps_the_committed_text_when_remainder_reconversion_fails() {
+        let failure = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut engine = Engine::open_with_zenz_model(
+            dictionary_root(),
+            Box::new(FailingRemainderModel {
+                failure: Arc::clone(&failure),
+            }),
+        )
+        .unwrap();
+        let request = |request_id, payload| protocol::Envelope {
+            protocol_version: PROTOCOL_VERSION,
+            request_id,
+            session_id: "commit-remainder-failure".into(),
+            payload: Some(payload),
+            trace: Vec::new(),
+        };
+        let state = |response: protocol::Envelope| match response.payload.unwrap() {
+            Payload::StateResponse(state) => state,
+            other => panic!("unexpected response: {other:?}"),
+        };
+        engine.handle(request(
+            1,
+            Payload::StartSession(protocol::StartSession {
+                input_style: protocol::InputStyle::Direct as i32,
+                keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
+                ..Default::default()
+            }),
+        ));
+        state(engine.handle(request(
+            2,
+            Payload::KeyEvent(protocol::KeyEvent {
+                action: protocol::UserAction::Input as i32,
+                text: "はし".into(),
+                ..Default::default()
+            }),
+        )));
+        let selecting = state(engine.handle(request(
+            3,
+            Payload::KeyEvent(protocol::KeyEvent {
+                action: protocol::UserAction::Right as i32,
+                shift: true,
+                ..Default::default()
+            }),
+        )));
+        let remainder = selecting
+            .candidates
+            .first()
+            .expect("segment selection exposes candidates")
+            .text
+            .clone();
+
+        // The segment selection committed; the remainder cannot be converted.
+        failure.store(true, std::sync::atomic::Ordering::SeqCst);
+        let committed = state(engine.handle(request(
+            4,
+            Payload::KeyEvent(protocol::KeyEvent {
+                action: protocol::UserAction::Right as i32,
+                ..Default::default()
+            }),
+        )));
+
+        assert_eq!(committed.commit, remainder);
+        assert!(committed.preedit.is_empty());
+        assert!(committed.reset);
+        let session = &engine.sessions["commit-remainder-failure"];
+        assert!(session.conversion.composing().is_empty());
+        assert_eq!(session.input_mode, InputMode::None);
+        assert!(session.display_candidates.is_empty());
     }
 
     #[test]

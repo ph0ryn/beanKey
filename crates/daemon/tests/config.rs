@@ -113,3 +113,98 @@ fn rejects_the_obsolete_llama_backend_directory_setting() {
         "unexpected config error: {error}"
     );
 }
+
+#[test]
+fn reports_the_configuration_path_when_reading_fails() {
+    let missing = tempfile::tempdir()
+        .unwrap()
+        .path()
+        .join("missing-config.toml");
+    match DaemonConfig::load(&missing) {
+        Err(DaemonConfigError::Read { path, .. }) => assert_eq!(path, missing),
+        other => panic!("unreadable configuration did not name its path: {other:?}"),
+    }
+}
+
+#[test]
+fn requires_a_positive_learning_limit_unless_learning_is_disabled() {
+    match DaemonConfig::parse("[learning]\nmax_count = 0\n") {
+        Err(DaemonConfigError::InvalidValue { field, reason }) => {
+            assert_eq!(field, "learning.max_count");
+            assert!(reason.contains("nothing"), "unexpected reason: {reason}");
+        }
+        other => panic!("zero learning records must be rejected: {other:?}"),
+    }
+    let disabled = DaemonConfig::parse("[learning]\nmode = \"nothing\"\nmax_count = 0\n").unwrap();
+    assert_eq!(disabled.learning.max_count, 0);
+}
+
+#[test]
+fn bounds_the_conversion_candidate_count() {
+    assert!(DaemonConfig::parse("[conversion]\nn_best = 100\n").is_ok());
+    assert!(matches!(
+        DaemonConfig::parse("[conversion]\nn_best = 101\n"),
+        Err(DaemonConfigError::InvalidConversionCandidateCount)
+    ));
+}
+
+#[test]
+fn validates_lm_typo_parameters_even_when_disabled() {
+    for (setting, expected_field) in [
+        ("beam_size = 0", "lm_typo.beam_size"),
+        ("beam_size = 257", "lm_typo.beam_size"),
+        ("top_k = 0", "lm_typo.top_k"),
+        ("top_k = 257", "lm_typo.top_k"),
+        ("n_best = 0", "lm_typo.n_best"),
+        ("n_best = 65", "lm_typo.n_best"),
+        ("max_steps = 129", "lm_typo.max_steps"),
+        ("substitution_cost = -1.0", "lm_typo.substitution_cost"),
+        ("deletion_cost = nan", "lm_typo.deletion_cost"),
+        ("transposition_cost = inf", "lm_typo.transposition_cost"),
+    ] {
+        let source = format!("[lm_typo]\n{setting}\n");
+        match DaemonConfig::parse(&source) {
+            Err(DaemonConfigError::InvalidValue { field, .. }) => {
+                assert_eq!(field, expected_field, "unexpected field for {setting}");
+            }
+            other => panic!("disabled lm_typo accepted an invalid {setting}: {other:?}"),
+        }
+    }
+    assert!(
+        DaemonConfig::parse(
+            "[lm_typo]\nbeam_size = 256\ntop_k = 256\nn_best = 64\nmax_steps = 128\n"
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn rejects_invalid_ngram_parameters_even_when_disabled() {
+    for (n, discount) in [("2", "0.0"), ("5", "0.75"), ("2", "0.999")] {
+        let source = format!(
+            "[lm_typo.ngram]\nprefix = '/model/lm_'\ntokenizer = '/model/tokenizer.json'\nn = {n}\ndiscount = {discount}\n"
+        );
+        assert!(
+            DaemonConfig::parse(&source).is_ok(),
+            "valid ngram parameters were rejected: {source}"
+        );
+    }
+    for (n, discount) in [
+        ("1", "0.5"),
+        ("5", "1.0"),
+        ("5", "-0.1"),
+        ("5", "nan"),
+        ("5", "inf"),
+    ] {
+        let source = format!(
+            "[lm_typo.ngram]\nprefix = '/model/lm_'\ntokenizer = '/model/tokenizer.json'\nn = {n}\ndiscount = {discount}\n"
+        );
+        assert!(
+            matches!(
+                DaemonConfig::parse(&source),
+                Err(DaemonConfigError::InvalidValue { .. })
+            ),
+            "invalid ngram parameters were accepted: {source}"
+        );
+    }
+}

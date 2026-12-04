@@ -197,3 +197,35 @@ fi
 if compgen -G "$home/Library/Input Methods/.beanKey-install.*" >/dev/null; then
   fail 'fresh install failure must remove the staging directory'
 fi
+
+# A failed rollback must preserve the staging backup instead of deleting it.
+home="$root/restore-failure"
+previous_app="$home/Library/Input Methods/beanKey.app"
+mkdir -p "$(dirname "$previous_app")" "$home/Library/Application Support/beanKey"
+/usr/bin/ditto "$app" "$previous_app"
+printf 'preserved\n' > "$previous_app/Contents/Resources/previous-marker"
+injected="$root/injected-bin"
+mkdir -p "$injected"
+cat > "$injected/mv" <<'EOF'
+#!/bin/bash
+if [[ "$1" == -- && "$2" == */previous.app && "$3" == */beanKey.app ]]; then
+  exit 1
+fi
+exec /bin/mv "$@"
+EOF
+chmod +x "$injected/mv"
+if HOME="$home" PATH="$injected:$PATH" BEANKEY_TEST_REGISTER_FAILURE=1 \
+  /bin/bash "$package/bin/beankey-install" 2>"$root/restore-failure.err"; then
+  fail 'installer must fail when the previous bundle cannot be restored'
+fi
+[[ ! -e "$previous_app" ]] ||
+  fail 'a failed restore must not leave a partial destination'
+preserved_staging=("$home/Library/Input Methods"/.beanKey-install.*)
+[[ -e "${preserved_staging[0]}" ]] ||
+  fail 'a failed restore must preserve the staging directory'
+[[ -f "${preserved_staging[0]}/previous.app/Contents/Resources/previous-marker" ]] ||
+  fail 'a failed restore must preserve the previous bundle backup'
+grep -q '復元できませんでした' "$root/restore-failure.err" ||
+  fail 'a failed restore must explain the failure'
+grep -q 'previous.app' "$root/restore-failure.err" ||
+  fail 'a failed restore must report the preserved backup path'

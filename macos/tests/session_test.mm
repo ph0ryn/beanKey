@@ -933,6 +933,8 @@ static void candidateTypoWindowTest() {
   beankey::v2::StateResponse normal;
   normal.set_candidate_window(beankey::v2::CANDIDATE_WINDOW_SELECTING);
   normal.set_selected_candidate(0);
+  normal.set_learning_writable(true);
+  normal.set_lm_typo_available(true);
   auto *candidate = normal.add_candidates();
   candidate->set_text("通常候補");
   candidate->set_index(42);

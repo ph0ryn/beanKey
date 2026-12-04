@@ -214,6 +214,14 @@ ClientResponse Client::request(const v2::Envelope &request,
       return protocolFailure(v2::ProtocolError::CODE_INVALID_PAYLOAD,
                              "response does not match the request", true);
     }
+    if (!response.response().has_state_response() &&
+        !response.response().has_protocol_error()) {
+      // An empty Response wrapper carries no state and no error: treat it as a
+      // framing-level failure so both frontends reset consistently.
+      disconnect();
+      return protocolFailure(v2::ProtocolError::CODE_INVALID_PAYLOAD,
+                             "response has no payload", true);
+    }
     ClientResponse result;
     result.envelope = std::move(response);
     return result;

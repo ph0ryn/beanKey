@@ -32,7 +32,12 @@ cleanup() {
     fi
     if [[ "$restore_previous" == true && -e "$staging/previous.app" ]]; then
       rm -rf -- "$destination"
-      mv -- "$staging/previous.app" "$destination"
+      if ! mv -- "$staging/previous.app" "$destination"; then
+        echo "以前のbeanKey.appを復元できませんでした。バックアップを $staging/previous.app に保持しています。手動で復元してください。" >&2
+        # Keep the staging directory so the backup survives the failed rollback.
+        staging=
+        exit 1
+      fi
     fi
     if [[ "$gc_root_changed" == true ]]; then
       rm -f -- "$package_root"

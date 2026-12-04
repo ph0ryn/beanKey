@@ -191,11 +191,12 @@ int main() {
     WrongSessionId,
     CorrelatedProtocolError,
     ConnectionProtocolError,
+    EmptyResponse,
   };
   for (const auto responseCase :
        {ResponseCase::WrongVersion, ResponseCase::WrongRequestId,
         ResponseCase::WrongSessionId, ResponseCase::CorrelatedProtocolError,
-        ResponseCase::ConnectionProtocolError}) {
+        ResponseCase::ConnectionProtocolError, ResponseCase::EmptyResponse}) {
     const int listener = openListener(socketPath, address);
     std::thread server([listener, responseCase] {
       const int connection = acceptConnection(listener);
@@ -231,6 +232,10 @@ int main() {
         response.mutable_response()->mutable_protocol_error()->set_message(
             "unsupported protocol version 1");
         break;
+      case ResponseCase::EmptyResponse:
+        // A matched envelope whose Response wrapper has no payload is invalid.
+        response.mutable_response()->Clear();
+        break;
       }
       writeFrame(connection, response.SerializeAsString());
       close(connection);
@@ -248,6 +253,7 @@ int main() {
     case ResponseCase::WrongVersion:
     case ResponseCase::WrongRequestId:
     case ResponseCase::WrongSessionId:
+    case ResponseCase::EmptyResponse:
       assert(reply.connectionLevel);
       assert(reply.error->code() == beankey::v2::ProtocolError::CODE_INVALID_PAYLOAD);
       assert(!client.connected());

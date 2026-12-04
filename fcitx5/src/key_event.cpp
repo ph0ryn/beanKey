@@ -145,8 +145,6 @@ void populateKeyEvent(const fcitx::KeyEvent &source, v2::KeyEvent *target) {
       target->set_shift(true);
     }
   }
-  const fcitx::KeyStates shortcutModifiers(
-      {fcitx::KeyState::Ctrl, fcitx::KeyState::Alt});
   target->set_option(states.test(fcitx::KeyState::Alt) &&
                      !states.test(fcitx::KeyState::Ctrl));
   const std::string inputText = printableKeyText(source.key().sym());

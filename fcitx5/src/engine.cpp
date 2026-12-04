@@ -36,6 +36,10 @@ namespace {
 constexpr std::uint32_t kCandidatePageSize = 9;
 // Maximum Unicode scalar values kept on either side of the selection.
 constexpr std::size_t kSurroundingWindow = 1024;
+// A selection wider than these limits would defeat the bounded window, so the
+// surrounding text is omitted entirely instead of serializing a huge span.
+constexpr std::size_t kSurroundingSelectionCharacters = 2048;
+constexpr std::size_t kSurroundingSelectionBytes = 4096;
 
 std::atomic<std::uint64_t> nextSessionId{1};
 
@@ -99,8 +103,22 @@ int byteOffset(const std::string &text, std::size_t characterOffset) {
   return static_cast<int>(utf8::ncharByteLength(text.begin(), clamped));
 }
 
-std::unique_ptr<CommonCandidateList> makeCandidateList() {
-  auto candidates = std::make_unique<CommonCandidateList>();
+// Digit keys only select rows for windows the daemon marked as selectable.
+// Preview rows are ordinary text input targets, as on macOS.
+class BeanKeyCandidateList final : public CommonCandidateList {
+public:
+  explicit BeanKeyCandidateList(bool digitSelection)
+      : digitSelection_(digitSelection) {}
+
+  bool digitSelection() const { return digitSelection_; }
+
+private:
+  bool digitSelection_;
+};
+
+std::unique_ptr<BeanKeyCandidateList>
+makeCandidateList(bool digitSelection) {
+  auto candidates = std::make_unique<BeanKeyCandidateList>(digitSelection);
   candidates->setPageSize(kCandidatePageSize);
   candidates->setLayoutHint(CandidateLayoutHint::Vertical);
   return candidates;
@@ -226,11 +244,16 @@ bool BeanKeyState::processKey(KeyEvent &event) {
 
   const auto candidateList = inputContext_->inputPanel().candidateList();
   const int selection = event.key().digitSelection();
-  if (candidateList && selection >= 0 && selection < candidateList->size()) {
-    if (const auto *word =
-            dynamic_cast<const BeanKeyCandidateWord *>(
-                &candidateList->candidate(selection))) {
-      return selectCandidate(word->index());
+  if (selection >= 0) {
+    const auto *selectable =
+        dynamic_cast<const BeanKeyCandidateList *>(candidateList.get());
+    if (selectable != nullptr && selectable->digitSelection() &&
+        selection < selectable->size()) {
+      if (const auto *word =
+              dynamic_cast<const BeanKeyCandidateWord *>(
+                  &selectable->candidate(selection))) {
+        return selectCandidate(word->index());
+      }
     }
   }
 
@@ -387,13 +410,13 @@ bool BeanKeyState::apply(const beankey::v2::StateResponse &state) {
   }
 
   candidateIndices_.clear();
-  auto candidates = makeCandidateList();
   const auto window = state.candidate_window();
   // Typo corrections share the sliding, digit-selectable window with normal
   // candidate selection; the daemon owns which list is active.
   const bool selecting =
       window == beankey::v2::CANDIDATE_WINDOW_SELECTING ||
       window == beankey::v2::CANDIDATE_WINDOW_TYPO_CORRECTION;
+  auto candidates = makeCandidateList(selecting);
   if (selecting) {
     candidates->setSelectionKey(Key::keyListFromString("1 2 3 4 5 6 7 8 9"));
   } else {
@@ -482,14 +505,26 @@ void BeanKeyState::fillSurroundingText(
   const auto characters = characterCount(text);
   const auto cursor = std::min<std::size_t>(source.cursor(), characters);
   const auto anchor = std::min<std::size_t>(source.anchor(), characters);
+  const auto selectionStart = std::min(cursor, anchor);
+  const auto selectionEnd = std::max(cursor, anchor);
+  const auto selectionStartByte = byteOffset(text, selectionStart);
+  const auto selectionEndByte = byteOffset(text, selectionEnd);
+  // Omitting an oversized selection matches macOS and guarantees that the
+  // frame stays far below the 1 MiB limit even when the selection is huge.
+  if (selectionEnd - selectionStart > kSurroundingSelectionCharacters ||
+      static_cast<std::size_t>(selectionEndByte - selectionStartByte) >
+          kSurroundingSelectionBytes) {
+    surrounding->set_available(false);
+    return;
+  }
   // Bound the frame to a window around the selection. Large documents would
   // otherwise exceed the 1 MiB IPC limit.
   const auto startCharacter =
-      std::min(cursor, anchor) > kSurroundingWindow
-          ? std::min(cursor, anchor) - kSurroundingWindow
+      selectionStart > kSurroundingWindow
+          ? selectionStart - kSurroundingWindow
           : 0;
-  const auto endCharacter = std::min(
-      characters, std::max(cursor, anchor) + kSurroundingWindow);
+  const auto endCharacter =
+      std::min(characters, selectionEnd + kSurroundingWindow);
   surrounding->set_text(text.substr(byteOffset(text, startCharacter),
                                     byteOffset(text, endCharacter) -
                                         byteOffset(text, startCharacter)));

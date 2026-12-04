@@ -61,8 +61,7 @@ using namespace beankey;
   [_connection disconnect];
   [self clear];
 }
-- (BOOL)applyEnvelope:(const std::optional<v2::Envelope> &)envelope
-               commit:(BOOL)commit {
+- (BOOL)applyEnvelope:(const std::optional<v2::Envelope> &)envelope {
   if (!envelope ||
       envelope->body_case() != v2::Envelope::kResponse ||
       envelope->response().payload_case() != v2::Response::kStateResponse)
@@ -72,7 +71,7 @@ using namespace beankey;
     return NO;
   _state = state;
   [_panel showState:_state client:_textClient];
-  return commit ? YES : state.consumed();
+  return YES;
 }
 - (BOOL)start {
   if (_generation != _connection.generation)
@@ -100,7 +99,7 @@ using namespace beankey;
     }
     return NO;
   }
-  if (![self applyEnvelope:result.envelope commit:YES]) {
+  if (![self applyEnvelope:result.envelope]) {
     // A local presentation failure invalidates this session only; the shared
     // transport and other windows stay usable.
     [self clear];
@@ -118,10 +117,13 @@ using namespace beankey;
     }
     return NO;
   }
-  if (![self applyEnvelope:result.envelope commit:NO]) {
+  if (![self applyEnvelope:result.envelope]) {
     [self clear];
     return NO;
   }
+  // A valid response may legitimately leave the key unconsumed (idle
+  // passthrough or Ctrl+Backspace during composition) without discarding the
+  // session.
   return _state.consumed();
 }
 - (BOOL)select:(uint32_t)index {
@@ -208,7 +210,7 @@ using namespace beankey;
     const auto result = [_connection request:request];
     if (result.envelope) {
       // Apply the final commit so the marked text is inserted exactly once.
-      static_cast<void>([self applyEnvelope:result.envelope commit:YES]);
+      static_cast<void>([self applyEnvelope:result.envelope]);
     } else if (!result.connectionAlive) {
       [self fail];
     }

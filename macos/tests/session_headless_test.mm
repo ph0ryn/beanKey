@@ -278,6 +278,11 @@ static void serve(int socket, std::vector<Envelope> &requests) {
       state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
       preedit.clear();
     } else if (body.payload_case() == Request::kKeyEvent &&
+               body.key_event().input() == "u") {
+      // A valid passthrough key that the daemon leaves unconsumed: the active
+      // preedit must survive exactly as it was.
+      state->set_consumed(false);
+    } else if (body.payload_case() == Request::kKeyEvent &&
                body.key_event().action() == beankey::v2::USER_ACTION_INPUT) {
       state->set_consumed(true);
       const auto input = body.key_event().input();
@@ -384,6 +389,11 @@ static void sessionTest() {
   require([session handleEvent:key(kVK_ANSI_A, @"a") client:client],
           "compose before lifecycle commit");
   require(client.hasMarkedText, "composition is active before commit");
+  require(![session handleEvent:key(kVK_ANSI_U, @"u") client:client],
+          "an unconsumed key returns the event");
+  require([client.documentText isEqualToString:@"前😀後仮名😀仮名😀"] &&
+              client.hasMarkedText,
+          "an unconsumed key preserves the active marked text");
   [session commit:client];
   require([client.documentText isEqualToString:@"前😀後仮名😀仮名😀"] &&
               !client.hasMarkedText,
@@ -406,7 +416,8 @@ static void sessionTest() {
   [connection disconnect];
   server.join();
 
-  require(requests[0].size() == 6, "first connection sends six requests");
+  require(requests[0].size() == 7,
+          "first connection sends seven requests");
   const auto &start = requests[0][0];
   require(start.body_case() == Envelope::kRequest &&
               start.request().payload_case() == Request::kStartSession &&
@@ -428,15 +439,18 @@ static void sessionTest() {
                   Request::kSelectCandidate &&
               requests[0][2].request().select_candidate().index() == 0 &&
               requests[0][3].request().payload_case() == Request::kKeyEvent &&
-              requests[0][4].request().payload_case() ==
+              requests[0][3].request().key_event().input() == "a" &&
+              requests[0][4].request().payload_case() == Request::kKeyEvent &&
+              requests[0][4].request().key_event().input() == "u" &&
+              requests[0][5].request().payload_case() ==
                   Request::kCommitComposition &&
-              requests[0][5].request().payload_case() == Request::kKeyEvent &&
-              requests[0][5].request().key_event().input() == "x",
+              requests[0][6].request().payload_case() == Request::kKeyEvent &&
+              requests[0][6].request().key_event().input() == "x",
           "wire order covers key input, selection, commit and failure");
   for (std::size_t i = 0; i < requests[0].size(); ++i)
     require(requests[0][i].session_id() == start.session_id() &&
                 requests[0][i].request_id() == i + 1,
-            "first connection request IDs are ordered");
+            "an unconsumed key keeps the session ID and request order");
 
   require(requests[1].size() == 3, "replacement connection sends three requests");
   const auto &restart = requests[1][0];

@@ -27,7 +27,9 @@ struct ClientResponse {
   bool connectionLevel = false;
 
   bool ok() const {
-    return kind == ClientErrorKind::None && envelope.has_value();
+    return kind == ClientErrorKind::None && envelope.has_value() &&
+           (envelope->response().has_state_response() ||
+            envelope->response().has_protocol_error());
   }
 };
 

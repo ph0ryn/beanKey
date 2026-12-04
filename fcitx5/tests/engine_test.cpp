@@ -251,7 +251,7 @@ bool serve(int connection, Recorded &recorded) {
     }
     case Request::kKeyEvent: {
       const auto &key = body.key_event();
-      if (key.surrounding_text().available()) {
+      {
         std::lock_guard lock(recorded.mutex);
         recorded.lastSurrounding = key.surrounding_text();
       }
@@ -340,6 +340,22 @@ bool serve(int connection, Recorded &recorded) {
         break;
       }
       if (action == beankey::v2::USER_ACTION_INPUT) {
+        if (key.input() == "v") {
+          session.preedit = "かな";
+          state->set_consumed(true);
+          state->set_preedit(session.preedit);
+          state->set_preedit_cursor(2);
+          state->set_highlighted_preedit_length(2);
+          state->set_input_state(beankey::v2::INPUT_STATE_PREVIEWING);
+          state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_PREVIEW);
+          state->set_selected_candidate(0);
+          auto *candidate = state->add_candidates();
+          candidate->set_text(session.preedit);
+          candidate->set_index(0);
+          candidate->set_is_regular(true);
+          session.normal = *state;
+          break;
+        }
         if (key.input() == "e") {
           response.mutable_response()->mutable_protocol_error()->set_code(
               beankey::v2::ProtocolError::CODE_INVALID_PAYLOAD);
@@ -748,6 +764,34 @@ int main() {
                    "empty typo response did not restore the normal rows") &&
             valid;
 
+    // Preview rows are not digit-selectable: `1` must become text input.
+    valid = report(press(fcitx::Key(FcitxKey_v)),
+                   "preview input was not accepted") &&
+            valid;
+    valid = report(inputContext.inputPanel().candidateList() &&
+                       inputContext.inputPanel().candidateList()->size() == 1,
+                   "preview row did not reach Fcitx") &&
+            valid;
+    std::size_t selectedBeforePreviewDigit = 0;
+    {
+      std::lock_guard lock(recorded.mutex);
+      selectedBeforePreviewDigit = recorded.selectedCandidates.size();
+    }
+    valid = report(press(fcitx::Key(FcitxKey_1)),
+                   "preview digit was not accepted") &&
+            valid;
+    {
+      std::lock_guard lock(recorded.mutex);
+      valid = report(recorded.selectedCandidates.size() ==
+                         selectedBeforePreviewDigit,
+                     "a preview digit must not select a candidate") &&
+              valid;
+      valid = report(!recorded.forwardedInputs.empty() &&
+                         recorded.forwardedInputs.back() == "1",
+                     "a preview digit must be forwarded as text input") &&
+              valid;
+    }
+
     // Local stale rows are ignored without touching the shared connection.
     valid = report(!engine.state(&inputContext)->selectCandidate(999),
                    "a stale local candidate index was sent to the daemon") &&
@@ -785,6 +829,32 @@ int main() {
     valid = report(press(fcitx::Key(FcitxKey_a)),
                    "input with large surrounding text was not accepted") &&
             valid;
+    {
+      std::lock_guard lock(recorded.mutex);
+      valid = report(recorded.lastSurrounding.available() &&
+                         recorded.lastSurrounding.text().size() == 7572 &&
+                         recorded.lastSurrounding.cursor() == 1524 &&
+                         recorded.lastSurrounding.anchor() == 1024,
+                     "surrounding text was not bounded and rebased") &&
+              valid;
+    }
+
+    // A selection wider than the bound omits surrounding text entirely.
+    std::string largeDocument;
+    for (int index = 0; index < 5000; ++index)
+      largeDocument += "あ";
+    inputContext.surroundingText().setText(largeDocument, 4000, 0);
+    inputContext.updateSurroundingText();
+    valid = report(press(fcitx::Key(FcitxKey_a)),
+                   "input with an oversized selection was not accepted") &&
+            valid;
+    {
+      std::lock_guard lock(recorded.mutex);
+      valid = report(!recorded.lastSurrounding.available() &&
+                         recorded.lastSurrounding.text().empty(),
+                     "an oversized selection must omit surrounding text") &&
+              valid;
+    }
 
     // A transport failure disconnects the shared client and clears the UI.
     const auto committedBeforeFailure = inputContext.committed();
@@ -831,10 +901,8 @@ int main() {
                        std::vector<std::uint32_t>({1}),
                    "digit selection did not send the absolute typo index") &&
             valid;
-    valid = report(recorded.lastSurrounding.text().size() == 7572 &&
-                       recorded.lastSurrounding.cursor() == 1524 &&
-                       recorded.lastSurrounding.anchor() == 1024,
-                   "surrounding text was not bounded and rebased") &&
+    valid = report(recorded.selectedCandidates.empty(),
+                   "a preview digit selected an ordinary candidate") &&
             valid;
   }
   valid = report(unlink(socketPath.c_str()) == 0,

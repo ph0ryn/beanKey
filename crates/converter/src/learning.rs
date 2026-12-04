@@ -1378,7 +1378,10 @@ mod tests {
                 count: 1,
             })
             .collect::<Vec<_>>();
-        write_encoded_files(&directory, &encode_files(&records, &character_ids()).unwrap());
+        write_encoded_files(
+            &directory,
+            &encode_files(&records, &character_ids()).unwrap(),
+        );
 
         let recovered =
             LearningMemory::open(&directory, LearningMode::OnlyOutput, 128, character_ids())

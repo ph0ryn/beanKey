@@ -1,0 +1,1384 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use beankey_converter::{
+    DictionaryMetadata, ForeignCompletionProvider, ForeignLanguage, NormalConverter,
+    PredictionMode, TypoCorrectionMode, ZenzInferenceError, ZenzLanguageModel, ZenzV3Config,
+    ZenzVersionConfig,
+};
+
+use super::resources::{
+    DESKTOP_GENERAL_MID, DESKTOP_PROPER_NOUN_CID, DESKTOP_USER_DICTIONARY_VALUE, SharedResources,
+    default_user_dictionary, desktop_dynamic_shortcuts,
+};
+use super::session::{InputMode, SessionState, SurroundingContext, suffix_edit_prediction};
+use super::*;
+use crate::protocol::envelope::Payload;
+use crate::protocol::protocol_error::Code;
+use crate::{
+    ConversionConfig, InputStyleConfig, KeyboardLanguageConfig, LearningConfig, LearningModeConfig,
+    PROTOCOL_VERSION, PredictionConfig, protocol,
+};
+
+fn resources_mut(engine: &mut Engine) -> &mut SharedResources {
+    Arc::get_mut(&mut engine.resources).expect("test engines keep their resources unique")
+}
+
+fn request_active_candidates(engine: &mut Engine, session: &mut SessionState) {
+    let mut context = SessionContext {
+        resources: &engine.resources,
+        zenz_evaluator: &mut engine.zenz_evaluator,
+    };
+    context
+        .request_candidates_for_active_target(session, false, None)
+        .unwrap();
+}
+
+fn dictionary_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../converter/assets/dictionary/azookeyKanaKanji/Dictionary")
+}
+
+struct GreekCompleter;
+
+struct BackspaceTypoModel {
+    correction: bool,
+    failure: Option<ZenzInferenceError>,
+    requests: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ZenzLanguageModel for BackspaceTypoModel {
+    fn vocabulary_size(&self) -> usize {
+        5
+    }
+    fn eos_token(&self) -> i32 {
+        0
+    }
+    fn tokenize(&mut self, text: &str, add_special: bool) -> Result<Vec<i32>, ZenzInferenceError> {
+        if add_special || text.contains('\u{ee00}') {
+            self.correction = !text.contains('\u{ee01}');
+            if self.correction {
+                self.requests
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            return Ok(vec![1]);
+        }
+        Ok(text
+            .chars()
+            .map(|c| match c {
+                'カ' => 2,
+                'キ' => 3,
+                'ク' => 4,
+                _ => 1,
+            })
+            .collect())
+    }
+    fn token_to_piece(&mut self, token: i32) -> Result<Vec<u8>, ZenzInferenceError> {
+        Ok(match token {
+            2 => "カ".as_bytes().to_vec(),
+            3 => "キ".as_bytes().to_vec(),
+            4 => "ク".as_bytes().to_vec(),
+            _ => Vec::new(),
+        })
+    }
+    fn next_logits(&mut self, tokens: &[i32]) -> Result<Vec<f32>, ZenzInferenceError> {
+        if !self.correction {
+            // Keep conversion on the real dictionary fallback, independently
+            // of the deterministic LM used to rank typo corrections.
+            return Err(ZenzInferenceError::ContextCapacity {
+                tokens: 65,
+                capacity: 64,
+            });
+        }
+        if let Some(error) = self.failure.take() {
+            return Err(error);
+        }
+        let next = match tokens.len() {
+            1 => 3, // キ
+            2 => 4, // ク
+            3 => 2, // カ
+            _ => 0,
+        };
+        let mut logits = vec![-12.0; 5];
+        logits[next] = 12.0;
+        Ok(logits)
+    }
+}
+
+#[test]
+fn backspace_typo_prediction_keeps_its_target_and_tab_does_not_commit() {
+    for live_conversion in [false, true] {
+        for (enabled, input) in [(false, "かくか"), (true, "きくか"), (true, "かくか")] {
+            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut engine = Engine::open_with_zenz_model(
+                dictionary_root(),
+                Box::new(BackspaceTypoModel {
+                    correction: false,
+                    failure: None,
+                    requests: Arc::clone(&requests),
+                }),
+            )
+            .unwrap();
+            let resources = resources_mut(&mut engine);
+            resources.live_conversion = live_conversion;
+            resources.lm_typo_enabled = enabled;
+            resources.lm_typo_ngram = resources.zenz_model.clone();
+            resources.lm_typo_config.beam_size = 8;
+            resources.lm_typo_config.top_k = 8;
+            resources.request_options.typo_correction = TypoCorrectionMode::Disabled;
+            let mut request_id = 1;
+            let start = engine.handle(protocol::Envelope {
+                protocol_version: PROTOCOL_VERSION,
+                request_id,
+                session_id: "backspace-typo".into(),
+                payload: Some(Payload::StartSession(protocol::StartSession {
+                    input_style: protocol::InputStyle::Direct as i32,
+                    ..Default::default()
+                })),
+                trace: Vec::new(),
+            });
+            assert!(matches!(start.payload, Some(Payload::StateResponse(_))));
+            let mut send = |engine: &mut Engine, action: protocol::UserAction, text: &str| {
+                request_id += 1;
+                let reply = engine.handle(protocol::Envelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id,
+                    session_id: "backspace-typo".into(),
+                    payload: Some(Payload::KeyEvent(protocol::KeyEvent {
+                        action: action as i32,
+                        text: text.into(),
+                        ..Default::default()
+                    })),
+                    trace: Vec::new(),
+                });
+                match reply.payload {
+                    Some(Payload::StateResponse(state)) => state,
+                    other => panic!("unexpected response: {other:?}"),
+                }
+            };
+            send(&mut engine, protocol::UserAction::Input, input);
+            let deleted = send(&mut engine, protocol::UserAction::Backspace, "");
+            assert_eq!(
+                deleted.preedit,
+                if input == "かくか" {
+                    "かく"
+                } else {
+                    "きく"
+                }
+            );
+            if !enabled || input == "きくか" {
+                assert!(
+                    deleted.prediction.is_none(),
+                    "disabled or identical correction must not be offered"
+                );
+                continue;
+            }
+            let first = deleted
+                .prediction
+                .expect("Backspace must offer an LM correction of the pre-delete input");
+            assert_eq!(first.append_text, "きくか");
+            assert_eq!(first.delete_count, 2);
+            assert!(!first.display_text.is_empty());
+            let repeated = send(&mut engine, protocol::UserAction::Backspace, "");
+            let prediction = repeated.prediction.unwrap();
+            assert_eq!(prediction.display_text, first.display_text);
+            assert_eq!(prediction.append_text, "きくか");
+            assert_eq!(prediction.delete_count, 1);
+            assert_eq!(
+                requests.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "continuous deletion reuses the correction target"
+            );
+            let accepted = send(&mut engine, protocol::UserAction::Tab, "");
+            assert!(accepted.consumed && accepted.commit.is_empty());
+            assert_eq!(
+                accepted.preedit,
+                if live_conversion {
+                    first.display_text.as_str()
+                } else {
+                    "きくか"
+                }
+            );
+            let committed = send(&mut engine, protocol::UserAction::Enter, "");
+            assert_eq!(committed.commit, accepted.preedit);
+            assert!(committed.preedit.is_empty() && committed.prediction.is_none());
+            send(&mut engine, protocol::UserAction::Input, "かくか");
+            send(&mut engine, protocol::UserAction::Backspace, "");
+            assert_eq!(
+                requests.load(std::sync::atomic::Ordering::SeqCst),
+                2,
+                "a new composition cannot reuse an old correction"
+            );
+            let entered = send(&mut engine, protocol::UserAction::Enter, "");
+            assert_eq!(
+                entered.commit, "かく",
+                "Enter must not accept the correction prediction"
+            );
+            send(&mut engine, protocol::UserAction::Input, "かくか");
+            send(&mut engine, protocol::UserAction::Backspace, "");
+            let changed = send(&mut engine, protocol::UserAction::Input, "か");
+            assert!(
+                changed.prediction.is_none(),
+                "typing clears the correction target"
+            );
+            send(&mut engine, protocol::UserAction::Backspace, "");
+            assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 4);
+            let selecting = send(&mut engine, protocol::UserAction::Down, "");
+            assert!(selecting.prediction.is_none());
+            let mut cancelled = selecting;
+            for _ in 0..3 {
+                cancelled = send(&mut engine, protocol::UserAction::Escape, "");
+            }
+            assert!(cancelled.prediction.is_none() && cancelled.preedit.is_empty());
+            send(&mut engine, protocol::UserAction::Input, "きくかかか");
+            let deleted = send(&mut engine, protocol::UserAction::Backspace, "");
+            let pure_delete = deleted
+                .prediction
+                .expect("shorter correction must be offered");
+            assert!(pure_delete.append_text.is_empty());
+            assert_eq!(pure_delete.delete_count, 1);
+            let accepted = send(&mut engine, protocol::UserAction::Tab, "");
+            assert!(accepted.commit.is_empty());
+            assert_eq!(
+                accepted.preedit, "きくか",
+                "pure deletion keeps raw reading even during live conversion"
+            );
+        }
+    }
+}
+
+#[test]
+fn backspace_correction_capacity_falls_back_but_other_errors_reset_and_recover() {
+    for failure in [
+        ZenzInferenceError::ContextCapacity {
+            tokens: 65,
+            capacity: 64,
+        },
+        ZenzInferenceError::Message("injected typo failure".into()),
+    ] {
+        let capacity = failure.is_context_capacity_exceeded();
+        let mut engine = Engine::open_with_zenz_model(
+            dictionary_root(),
+            Box::new(BackspaceTypoModel {
+                correction: false,
+                failure: Some(failure),
+                requests: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }),
+        )
+        .unwrap();
+        let resources = resources_mut(&mut engine);
+        resources.live_conversion = false;
+        resources.lm_typo_enabled = true;
+        resources.lm_typo_ngram = resources.zenz_model.clone();
+        resources.request_options.japanese_prediction = PredictionMode::Manual;
+        let mut request_id = 0;
+        let mut send = |engine: &mut Engine, payload| {
+            request_id += 1;
+            engine
+                .handle(protocol::Envelope {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id,
+                    session_id: "backspace-error".into(),
+                    payload: Some(payload),
+                    trace: Vec::new(),
+                })
+                .payload
+        };
+        send(
+            &mut engine,
+            Payload::StartSession(protocol::StartSession {
+                input_style: protocol::InputStyle::Direct as i32,
+                ..Default::default()
+            }),
+        );
+        send(
+            &mut engine,
+            Payload::KeyEvent(protocol::KeyEvent {
+                action: protocol::UserAction::Input as i32,
+                text: "きょう".into(),
+                ..Default::default()
+            }),
+        );
+        let deleted = send(
+            &mut engine,
+            Payload::KeyEvent(protocol::KeyEvent {
+                action: protocol::UserAction::Backspace as i32,
+                ..Default::default()
+            }),
+        );
+        if capacity {
+            let Some(Payload::StateResponse(state)) = deleted else {
+                panic!("capacity cannot reset input: {deleted:?}")
+            };
+            assert_eq!(state.preedit, "きょ");
+            assert!(
+                state.prediction.is_some(),
+                "ordinary prediction survives typo model capacity"
+            );
+            assert!(state.commit.is_empty());
+        } else {
+            assert!(matches!(deleted, Some(Payload::ProtocolError(error))
+                if error.code == Code::Internal as i32 && error.message.contains("injected typo failure")));
+        }
+        let recovered = send(
+            &mut engine,
+            Payload::KeyEvent(protocol::KeyEvent {
+                action: protocol::UserAction::Input as i32,
+                text: "あ".into(),
+                ..Default::default()
+            }),
+        );
+        let Some(Payload::StateResponse(recovered)) = recovered else {
+            panic!("input must recover: {recovered:?}")
+        };
+        assert_eq!(recovered.preedit, if capacity { "きょあ" } else { "あ" });
+    }
+}
+
+#[test]
+fn correction_suffix_edits_count_graphemes_not_scalars() {
+    for (current, target, deleted, appended) in [
+        ("くだし", "ください", 1, "さい"),
+        ("くだ", "ください", 0, "さい"),
+        ("か\u{3099}し", "か\u{3099}さい", 1, "さい"),
+        ("👩‍💻し", "👩‍💻さい", 1, "さい"),
+        ("ください", "くだ", 2, ""),
+    ] {
+        let prediction = suffix_edit_prediction(current, target, "表示").unwrap();
+        assert_eq!(
+            (prediction.delete_count, prediction.append_text.as_str()),
+            (deleted, appended)
+        );
+    }
+    assert!(suffix_edit_prediction("同じ", "同じ", "表示").is_none());
+}
+
+struct PredictionCapacityModel {
+    fail_review: bool,
+    generated: bool,
+    failed: bool,
+    generation_calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ZenzLanguageModel for PredictionCapacityModel {
+    fn vocabulary_size(&self) -> usize {
+        5
+    }
+    fn eos_token(&self) -> i32 {
+        2
+    }
+    fn tokenize(&mut self, _text: &str, add_special: bool) -> Result<Vec<i32>, ZenzInferenceError> {
+        Ok(vec![if add_special { 1 } else { 3 }])
+    }
+    fn token_to_piece(&mut self, token: i32) -> Result<Vec<u8>, ZenzInferenceError> {
+        Ok(match token {
+            3 => "カ".as_bytes().to_vec(),
+            4 => "。".as_bytes().to_vec(),
+            _ => Vec::new(),
+        })
+    }
+    fn next_logits(&mut self, tokens: &[i32]) -> Result<Vec<f32>, ZenzInferenceError> {
+        self.generation_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.generated = true;
+        if !self.fail_review && !self.failed {
+            self.failed = true;
+            return Err(ZenzInferenceError::ContextCapacity {
+                tokens: 65,
+                capacity: 64,
+            });
+        }
+        Ok(if tokens.contains(&3) {
+            vec![-10.0, -10.0, -10.0, 0.0, 10.0]
+        } else {
+            vec![-10.0, -10.0, -10.0, 10.0, 0.0]
+        })
+    }
+    fn logits_for_suffix(
+        &mut self,
+        tokens: &[i32],
+        start: usize,
+        _sequence: beankey_converter::ZenzInferenceSequence,
+    ) -> Result<Vec<f32>, ZenzInferenceError> {
+        if self.fail_review && self.generated && !self.failed {
+            self.failed = true;
+            return Err(ZenzInferenceError::ContextCapacity {
+                tokens: 65,
+                capacity: 64,
+            });
+        }
+        Ok([-10.0, -10.0, -10.0, 10.0, 0.0].repeat(tokens.len() - start))
+    }
+}
+
+#[test]
+fn prediction_capacity_discards_partial_neural_cache_and_retries() {
+    for fail_review in [false, true] {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dictionary = dictionary_root();
+        let mut engine = Engine::open_with_zenz_model(
+            dictionary,
+            Box::new(PredictionCapacityModel {
+                fail_review,
+                generated: false,
+                failed: false,
+                generation_calls: Arc::clone(&calls),
+            }),
+        )
+        .unwrap();
+        let resources = resources_mut(&mut engine);
+        resources.zenz_predictive_input = true;
+        resources.request_options.japanese_prediction = PredictionMode::Manual;
+        engine.handle(protocol::Envelope {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 1,
+            session_id: "prediction-capacity".into(),
+            payload: Some(Payload::StartSession(protocol::StartSession {
+                input_style: protocol::InputStyle::Direct as i32,
+                keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
+                ..Default::default()
+            })),
+            trace: Vec::new(),
+        });
+        let mut session = engine.sessions.remove("prediction-capacity").unwrap();
+        session.conversion.insert_str(
+            "ゐゑ🦀",
+            ConverterInputStyle::Direct,
+            &engine.resources.tables,
+        );
+        session.input_mode = InputMode::Composing;
+        assert!(
+            session
+                .conversion
+                .request_predictions(
+                    &NormalConverter::new(&engine.resources.dictionary),
+                    &engine.resources.tables,
+                    5,
+                )
+                .unwrap()
+                .is_empty(),
+            "fixture must not short-circuit into dictionary prediction"
+        );
+        request_active_candidates(&mut engine, &mut session);
+        assert!(
+            calls.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "fixture must reach neural input prediction before checking fallback"
+        );
+        assert_eq!(session.conversion.composing().surface(), "ゐゑ🦀");
+        assert!(
+            session
+                .display_candidates
+                .iter()
+                .all(|candidate| candidate.annotation != "Zenzai")
+        );
+        let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(before > 0, "fixture must reach neural input prediction");
+        // Same input: a retained cache from the failed predicted review would
+        // skip generation here. A new request must try the model normally.
+        request_active_candidates(&mut engine, &mut session);
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > before);
+        assert_eq!(session.conversion.composing().surface(), "ゐゑ🦀");
+        assert!(
+            session
+                .display_candidates
+                .iter()
+                .any(|candidate| candidate.annotation == "Zenzai")
+        );
+    }
+}
+
+struct TypoFailureModel {
+    failure: Arc<std::sync::atomic::AtomicU8>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ZenzLanguageModel for TypoFailureModel {
+    fn vocabulary_size(&self) -> usize {
+        3
+    }
+    fn eos_token(&self) -> i32 {
+        2
+    }
+    fn tokenize(
+        &mut self,
+        _text: &str,
+        _add_special: bool,
+    ) -> Result<Vec<i32>, ZenzInferenceError> {
+        Ok(vec![1])
+    }
+    fn token_to_piece(&mut self, _token: i32) -> Result<Vec<u8>, ZenzInferenceError> {
+        Ok(b"x".to_vec())
+    }
+    fn next_logits(&mut self, _tokens: &[i32]) -> Result<Vec<f32>, ZenzInferenceError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.failure.load(std::sync::atomic::Ordering::SeqCst) {
+            1 => Err(ZenzInferenceError::ContextCapacity {
+                tokens: 65,
+                capacity: 64,
+            }),
+            2 => Err(ZenzInferenceError::Message(
+                "synthetic decode failure".into(),
+            )),
+            _ => Ok(vec![0.0, 10.0, 0.0]),
+        }
+    }
+}
+
+#[test]
+fn typo_api_does_not_use_the_conversion_model_when_ngram_is_unavailable() {
+    let mut engine = Engine::open_with_zenz_model(
+        dictionary_root(),
+        Box::new(TypoFailureModel {
+            failure: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }),
+    )
+    .unwrap();
+    resources_mut(&mut engine).lm_typo_enabled = true;
+    let request = |request_id, payload| protocol::Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id,
+        session_id: "missing-typo-model".into(),
+        payload: Some(payload),
+        trace: Vec::new(),
+    };
+    engine.handle(request(
+        1,
+        Payload::StartSession(protocol::StartSession::default()),
+    ));
+    let response = engine.handle(request(
+        2,
+        Payload::RequestTypoCorrections(protocol::RequestTypoCorrections {}),
+    ));
+    assert!(
+        matches!(response.payload, Some(Payload::ProtocolError(error))
+        if error.code == Code::Internal as i32
+            && error.message.contains("N-gram model is unavailable"))
+    );
+}
+
+#[test]
+fn explicit_typo_capacity_preserves_input_clears_stale_results_and_retries() {
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    let failure = Arc::new(AtomicU8::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut engine = Engine::open_with_zenz_model(
+        dictionary_root(),
+        Box::new(TypoFailureModel {
+            failure: Arc::clone(&failure),
+            calls: Arc::clone(&calls),
+        }),
+    )
+    .unwrap();
+    let resources = resources_mut(&mut engine);
+    resources.lm_typo_enabled = true;
+    resources.lm_typo_ngram = resources.zenz_model.clone();
+    resources.lm_typo_config.beam_size = 2;
+    resources.lm_typo_config.top_k = 2;
+    resources.lm_typo_config.max_steps = Some(8);
+    let request = |id, payload| protocol::Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: id,
+        session_id: "typo-capacity".into(),
+        payload: Some(payload),
+        trace: Vec::new(),
+    };
+    let input = |text: &str| {
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            text: text.into(),
+            ..Default::default()
+        })
+    };
+    engine.handle(request(
+        1,
+        Payload::StartSession(protocol::StartSession {
+            input_style: protocol::InputStyle::RomanToKana as i32,
+            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
+            ..Default::default()
+        }),
+    ));
+    assert!(matches!(
+        engine.handle(request(2, input("kana"))).payload,
+        Some(Payload::StateResponse(_))
+    ));
+    engine
+        .sessions
+        .get_mut("typo-capacity")
+        .unwrap()
+        .typo_corrections
+        .push(beankey_converter::LmTypoCandidate {
+            corrected_input: "stale".into(),
+            converted_text: "stale".into(),
+            score: 0.0,
+            lm_score: 0.0,
+            channel_cost: 0.0,
+            prominence: 0.0,
+        });
+    failure.store(1, Ordering::SeqCst);
+    let limited = engine.handle(request(
+        3,
+        Payload::RequestTypoCorrections(protocol::RequestTypoCorrections {}),
+    ));
+    assert!(
+        matches!(limited.payload, Some(Payload::TypoCorrectionResponse(result)) if result.candidates.is_empty())
+    );
+    let session = &engine.sessions["typo-capacity"];
+    assert_eq!(session.conversion.composing().surface(), "かな");
+    assert!(session.typo_corrections.is_empty());
+    let before = calls.load(Ordering::SeqCst);
+    failure.store(0, Ordering::SeqCst);
+    let retry = engine.handle(request(
+        4,
+        Payload::RequestTypoCorrections(protocol::RequestTypoCorrections {}),
+    ));
+    assert!(matches!(
+        retry.payload,
+        Some(Payload::TypoCorrectionResponse(_))
+    ));
+    assert!(calls.load(Ordering::SeqCst) > before);
+    let committed = engine.handle(request(
+        5,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Enter as i32,
+            ..Default::default()
+        }),
+    ));
+    assert!(
+        matches!(committed.payload, Some(Payload::StateResponse(state)) if state.commit == "かな")
+    );
+
+    assert!(matches!(
+        engine.handle(request(6, input("kana"))).payload,
+        Some(Payload::StateResponse(_))
+    ));
+    failure.store(2, Ordering::SeqCst);
+    let broken = engine.handle(request(
+        7,
+        Payload::RequestTypoCorrections(protocol::RequestTypoCorrections {}),
+    ));
+    assert!(
+        matches!(broken.payload, Some(Payload::ProtocolError(error)) if error.code == Code::Internal as i32)
+    );
+    assert!(
+        engine.sessions["typo-capacity"]
+            .conversion
+            .composing()
+            .is_empty()
+    );
+    failure.store(0, Ordering::SeqCst);
+    assert!(matches!(engine.handle(request(8, input("ka"))).payload,
+        Some(Payload::StateResponse(state)) if state.preedit == "か"));
+}
+
+struct LivePrefixModel;
+
+impl ZenzLanguageModel for LivePrefixModel {
+    fn vocabulary_size(&self) -> usize {
+        5
+    }
+
+    fn eos_token(&self) -> i32 {
+        2
+    }
+
+    fn tokenize(&mut self, text: &str, add_special: bool) -> Result<Vec<i32>, ZenzInferenceError> {
+        Ok(if add_special {
+            vec![1]
+        } else if text == "箸" {
+            vec![4]
+        } else {
+            vec![3]
+        })
+    }
+
+    fn token_to_piece(&mut self, token: i32) -> Result<Vec<u8>, ZenzInferenceError> {
+        Ok(if token == 4 {
+            "箸".as_bytes().to_vec()
+        } else {
+            b"x".to_vec()
+        })
+    }
+
+    fn next_logits(&mut self, _tokens: &[i32]) -> Result<Vec<f32>, ZenzInferenceError> {
+        Ok(vec![0.0, 0.0, 0.0, 1.0, 10.0])
+    }
+}
+
+impl ForeignCompletionProvider for GreekCompleter {
+    fn completions(&self, language: ForeignLanguage, input: &str) -> Vec<String> {
+        if language == ForeignLanguage::Greek && input == "καλ" {
+            vec!["καλά".into()]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+#[test]
+fn mirrors_the_complete_desktop_dynamic_shortcut_set() {
+    let shortcuts = desktop_dynamic_shortcuts();
+
+    assert_eq!(shortcuts.len(), 41);
+    assert_eq!(
+        shortcuts
+            .iter()
+            .filter(|entry| entry.ruby == "キョウ")
+            .count(),
+        7
+    );
+    assert_eq!(
+        shortcuts
+            .iter()
+            .filter(|entry| entry.ruby == "イマ")
+            .count(),
+        3
+    );
+    assert!(shortcuts.iter().all(|entry| {
+        entry.left_id == DESKTOP_PROPER_NOUN_CID
+            && entry.right_id == DESKTOP_PROPER_NOUN_CID
+            && entry.meaning_id == DESKTOP_GENERAL_MID
+    }));
+}
+
+#[test]
+fn uses_the_desktop_score_for_built_in_product_names() {
+    let entries = default_user_dictionary();
+
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|entry| {
+        entry.base_value == DESKTOP_USER_DICTIONARY_VALUE
+            && entry.metadata.contains(DictionaryMetadata::USER_DICTIONARY)
+    }));
+}
+
+#[test]
+fn tab_keeps_the_accepted_prediction_in_following_zenz_candidates() {
+    let dictionary = dictionary_root();
+    let mut engine = Engine::open_with_zenz_model(dictionary, Box::new(LivePrefixModel)).unwrap();
+    let resources = resources_mut(&mut engine);
+    resources.zenz_inference_limit = 0;
+    resources.request_options.japanese_prediction = PredictionMode::Manual;
+    let request = |request_id, payload| protocol::Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id,
+        session_id: "accepted-prediction".into(),
+        payload: Some(payload),
+        trace: Vec::new(),
+    };
+    let state = |response: protocol::Envelope| {
+        let Payload::StateResponse(state) = response.payload.unwrap() else {
+            panic!("prediction acceptance did not return state");
+        };
+        state
+    };
+    engine.handle(request(
+        1,
+        Payload::StartSession(protocol::StartSession {
+            input_style: protocol::InputStyle::Direct as i32,
+            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
+            ..Default::default()
+        }),
+    ));
+    let composing = state(engine.handle(request(
+        2,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            text: "かみ".into(),
+            ..Default::default()
+        }),
+    )));
+    let prediction = composing.prediction.expect("prediction was not exposed");
+    let accepted = state(engine.handle(request(
+        3,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Tab as i32,
+            ..Default::default()
+        }),
+    )));
+    assert!(accepted.consumed);
+    assert!(!accepted.candidates.is_empty());
+    assert_eq!(accepted.candidates[0].text, prediction.display_text);
+    assert!(
+        accepted
+            .candidates
+            .iter()
+            .all(|candidate| { candidate.text.starts_with(&prediction.display_text) })
+    );
+    let extended = state(engine.handle(request(
+        4,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            text: "さま".into(),
+            ..Default::default()
+        }),
+    )));
+    assert!(!extended.candidates.is_empty());
+    assert!(
+        extended
+            .candidates
+            .iter()
+            .all(|candidate| { candidate.text.starts_with(&prediction.display_text) })
+    );
+    let selecting = state(engine.handle(request(
+        5,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Space as i32,
+            ..Default::default()
+        }),
+    )));
+    assert!(selecting.preedit.starts_with(&prediction.display_text));
+    let committed = state(engine.handle(request(
+        6,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Enter as i32,
+            ..Default::default()
+        }),
+    )));
+    assert!(committed.commit.starts_with(&prediction.display_text));
+    assert!(committed.preedit.is_empty());
+}
+
+#[test]
+fn uses_the_finalized_zenz_result_for_live_conversion() {
+    let dictionary = dictionary_root();
+    let mut engine = Engine::open_with_zenz_model(dictionary, Box::new(LivePrefixModel)).unwrap();
+    resources_mut(&mut engine).live_conversion = true;
+    let envelope = |request_id, payload| protocol::Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id,
+        session_id: "live-zenz".into(),
+        payload: Some(payload),
+        trace: Vec::new(),
+    };
+    engine.handle(envelope(
+        1,
+        Payload::StartSession(protocol::StartSession {
+            input_style: protocol::InputStyle::Direct as i32,
+            surrounding_text: None,
+            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
+            custom_input_table: String::new(),
+        }),
+    ));
+
+    let response = engine.handle(envelope(
+        2,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            text: "はし".into(),
+            ..Default::default()
+        }),
+    ));
+    let Payload::StateResponse(state) = response.payload.unwrap() else {
+        panic!("conversion did not return state");
+    };
+
+    assert_eq!(state.preedit, "箸");
+    assert_eq!(state.highlighted_preedit_length, 0);
+}
+
+#[test]
+fn learns_a_live_candidate_committed_with_enter() {
+    let dictionary = dictionary_root();
+    let learning_directory = tempfile::tempdir().unwrap();
+    let mut engine = Engine::open_with_zenz_model(dictionary, Box::new(LivePrefixModel)).unwrap();
+    resources_mut(&mut engine)
+        .load_learning(learning_directory.path(), &LearningConfig::default())
+        .unwrap();
+    resources_mut(&mut engine).live_conversion = true;
+    let envelope = |request_id, payload| protocol::Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id,
+        session_id: "live-enter-learning".into(),
+        payload: Some(payload),
+        trace: Vec::new(),
+    };
+    engine.handle(envelope(
+        1,
+        Payload::StartSession(protocol::StartSession {
+            input_style: protocol::InputStyle::Direct as i32,
+            surrounding_text: None,
+            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
+            custom_input_table: String::new(),
+        }),
+    ));
+    engine.handle(envelope(
+        2,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            text: "はし".into(),
+            ..Default::default()
+        }),
+    ));
+
+    let response = engine.handle(envelope(
+        3,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Enter as i32,
+            ..Default::default()
+        }),
+    ));
+    let Payload::StateResponse(state) = response.payload.unwrap() else {
+        panic!("conversion did not return state");
+    };
+
+    assert_eq!(state.commit, "箸");
+    assert!(!learning_directory.path().join("memory.louds").exists());
+    engine.handle(envelope(4, Payload::EndSession(protocol::EndSession {})));
+    assert!(learning_directory.path().join("memory.louds").exists());
+}
+
+struct FailingRemainderModel {
+    failure: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ZenzLanguageModel for FailingRemainderModel {
+    fn vocabulary_size(&self) -> usize {
+        5
+    }
+    fn eos_token(&self) -> i32 {
+        2
+    }
+    fn tokenize(&mut self, text: &str, add_special: bool) -> Result<Vec<i32>, ZenzInferenceError> {
+        Ok(if add_special {
+            vec![1]
+        } else if text == "箸" {
+            vec![4]
+        } else {
+            vec![3]
+        })
+    }
+    fn token_to_piece(&mut self, token: i32) -> Result<Vec<u8>, ZenzInferenceError> {
+        Ok(if token == 4 {
+            "箸".as_bytes().to_vec()
+        } else {
+            b"x".to_vec()
+        })
+    }
+    fn next_logits(&mut self, _tokens: &[i32]) -> Result<Vec<f32>, ZenzInferenceError> {
+        if self.failure.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ZenzInferenceError::Message(
+                "synthetic remainder failure".into(),
+            ));
+        }
+        Ok(vec![0.0, 0.0, 0.0, 1.0, 10.0])
+    }
+}
+
+#[test]
+fn keeps_the_committed_text_when_remainder_reconversion_fails() {
+    let failure = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut engine = Engine::open_with_zenz_model(
+        dictionary_root(),
+        Box::new(FailingRemainderModel {
+            failure: Arc::clone(&failure),
+        }),
+    )
+    .unwrap();
+    let request = |request_id, payload| protocol::Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id,
+        session_id: "commit-remainder-failure".into(),
+        payload: Some(payload),
+        trace: Vec::new(),
+    };
+    let state = |response: protocol::Envelope| match response.payload.unwrap() {
+        Payload::StateResponse(state) => state,
+        other => panic!("unexpected response: {other:?}"),
+    };
+    engine.handle(request(
+        1,
+        Payload::StartSession(protocol::StartSession {
+            input_style: protocol::InputStyle::Direct as i32,
+            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
+            ..Default::default()
+        }),
+    ));
+    state(engine.handle(request(
+        2,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            text: "はし".into(),
+            ..Default::default()
+        }),
+    )));
+    let selecting = state(engine.handle(request(
+        3,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Right as i32,
+            shift: true,
+            ..Default::default()
+        }),
+    )));
+    let remainder = selecting
+        .candidates
+        .first()
+        .expect("segment selection exposes candidates")
+        .text
+        .clone();
+
+    // The segment selection committed; the remainder cannot be converted.
+    failure.store(true, std::sync::atomic::Ordering::SeqCst);
+    let committed = state(engine.handle(request(
+        4,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Right as i32,
+            ..Default::default()
+        }),
+    )));
+
+    assert_eq!(committed.commit, remainder);
+    assert!(committed.preedit.is_empty());
+    assert!(committed.reset);
+    let session = &engine.sessions["commit-remainder-failure"];
+    assert!(session.conversion.composing().is_empty());
+    assert_eq!(session.input_mode, InputMode::None);
+    assert!(session.display_candidates.is_empty());
+}
+
+#[test]
+fn distinguishes_read_only_learning_management_from_candidate_forgetting() {
+    let dictionary = dictionary_root();
+    let state = tempfile::tempdir().unwrap();
+    let mut engine = Engine::open(dictionary).unwrap();
+    resources_mut(&mut engine)
+        .load_learning(
+            state.path(),
+            &LearningConfig {
+                mode: LearningModeConfig::OnlyOutput,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let response = engine.handle(protocol::Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: 1,
+        session_id: "read-only-learning".into(),
+        payload: Some(Payload::StartSession(protocol::StartSession {
+            input_style: protocol::InputStyle::RomanToKana as i32,
+            surrounding_text: None,
+            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
+            custom_input_table: String::new(),
+        })),
+        trace: Vec::new(),
+    });
+    let Some(Payload::StateResponse(response)) = response.payload else {
+        panic!("session start did not return state");
+    };
+    assert!(response.learning_available);
+    assert!(!response.learning_writable);
+}
+
+#[test]
+fn uses_the_configured_keyboard_language_for_unspecified_sessions() {
+    let dictionary = dictionary_root();
+    let mut engine = Engine::open(dictionary).unwrap();
+    let resources = resources_mut(&mut engine);
+    resources.foreign_completion_provider = Some(Arc::new(GreekCompleter));
+    resources
+        .apply_conversion_options(&ConversionConfig {
+            input_style: InputStyleConfig::Direct,
+            keyboard_language: KeyboardLanguageConfig::Greek,
+            foreign_prediction: PredictionConfig::Automatic,
+            ..Default::default()
+        })
+        .unwrap();
+    let envelope = |request_id, payload| protocol::Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id,
+        session_id: "greek".into(),
+        payload: Some(payload),
+        trace: Vec::new(),
+    };
+    engine.handle(envelope(
+        1,
+        Payload::StartSession(protocol::StartSession {
+            input_style: protocol::InputStyle::Unspecified as i32,
+            surrounding_text: None,
+            keyboard_language: protocol::KeyboardLanguage::Unspecified as i32,
+            custom_input_table: String::new(),
+        }),
+    ));
+
+    let response = engine.handle(envelope(
+        2,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            text: "καλ".into(),
+            ..Default::default()
+        }),
+    ));
+    let Payload::StateResponse(state) = response.payload.unwrap() else {
+        panic!("conversion did not return state");
+    };
+
+    assert!(
+        state
+            .candidates
+            .iter()
+            .any(|candidate| candidate.text == "καλά")
+    );
+}
+
+#[test]
+fn splits_fcitx_surrounding_text_around_the_selection() {
+    let context = surrounding_context(Some(&protocol::SurroundingText {
+        available: true,
+        text: "甲😀選択乙".into(),
+        cursor: 4,
+        anchor: 2,
+    }))
+    .unwrap();
+
+    assert_eq!(context.left.as_deref(), Some("甲😀"));
+    assert_eq!(context.right.as_deref(), Some("乙"));
+}
+
+#[test]
+fn limits_dynamic_context_to_thirty_trimmed_characters_on_the_current_line() {
+    let left = format!("ignored line\n   {}", "あ".repeat(35));
+    let text = format!("{left}選択{}   \nignored", "い".repeat(35));
+    let left_count = left.chars().count();
+    let context = surrounding_context(Some(&protocol::SurroundingText {
+        available: true,
+        text,
+        cursor: (left_count + 2) as u32,
+        anchor: left_count as u32,
+    }))
+    .unwrap();
+
+    assert_eq!(
+        context.left.as_deref(),
+        Some("ああああああああああああああああああああああああああああああ")
+    );
+    assert_eq!(
+        context.right.as_deref(),
+        Some("いいいいいいいいいいいいいいいいいいいいいいいいいいいいいい")
+    );
+}
+
+#[test]
+fn rejects_out_of_range_surrounding_text_positions() {
+    let error = surrounding_context(Some(&protocol::SurroundingText {
+        available: true,
+        text: "甲😀".into(),
+        cursor: 3,
+        anchor: 2,
+    }))
+    .unwrap_err();
+
+    assert!(error.contains("exceed 2 characters"));
+}
+
+#[test]
+fn applies_dynamic_context_without_replacing_zenz_conditions() {
+    let version = ZenzVersionConfig::V3(ZenzV3Config {
+        profile: Some("profile".into()),
+        left_context: Some("stale left".into()),
+        right_context: Some("stale right".into()),
+        ..Default::default()
+    });
+    let updated = version_with_context(
+        &version,
+        &SurroundingContext {
+            left: Some("left".into()),
+            right: Some("right".into()),
+        },
+    );
+
+    assert_eq!(
+        updated,
+        ZenzVersionConfig::V3(ZenzV3Config {
+            profile: Some("profile".into()),
+            left_context: Some("left".into()),
+            right_context: Some("right".into()),
+            ..Default::default()
+        })
+    );
+}
+
+#[test]
+fn applies_static_zenz_configuration() {
+    let dictionary = dictionary_root();
+    let mut engine = Engine::open(dictionary).unwrap();
+    resources_mut(&mut engine).apply_zenz_options(&crate::ZenzConfig {
+        inference_limit: 7,
+        rich_candidates: true,
+        predictive_input: true,
+        profile: Some("profile".into()),
+        topic: Some("topic".into()),
+        style: Some("style".into()),
+        preference: Some("preference".into()),
+        enable_alignment_separator: true,
+        personalization: None,
+    });
+
+    let resources = resources_mut(&mut engine);
+    assert_eq!(resources.zenz_inference_limit, 7);
+    assert!(resources.zenz_rich_candidates);
+    assert!(resources.zenz_predictive_input);
+    assert_eq!(
+        resources.zenz_version,
+        ZenzVersionConfig::V3(ZenzV3Config {
+            profile: Some("profile".into()),
+            topic: Some("topic".into()),
+            style: Some("style".into()),
+            preference: Some("preference".into()),
+            enable_alignment_separator: true,
+            ..Default::default()
+        })
+    );
+}
+
+#[test]
+fn loads_fixed_format_personalization_models() {
+    let dictionary = dictionary_root();
+    let ngram = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../converter/tests/data/ngram");
+    let mut engine = Engine::open(dictionary).unwrap();
+    let config = crate::ZenzConfig {
+        personalization: Some(crate::PersonalizationConfig {
+            base_ngram: ngram.join("lm"),
+            personal_ngram: ngram.join("personal"),
+            alpha: 0.5,
+        }),
+        ..Default::default()
+    };
+
+    resources_mut(&mut engine)
+        .load_zenz_personalization(&config)
+        .unwrap();
+
+    assert!(resources_mut(&mut engine).zenz_personalization.is_some());
+}
+
+#[test]
+fn returns_lm_typo_candidates_without_mutating_composition() {
+    let dictionary = dictionary_root();
+    let ngram = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../converter/tests/data/ngram/lm");
+    let tokenizer = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../converter/assets/tokenizer/tokenizer.json");
+    let mut engine = Engine::open(dictionary).unwrap();
+    resources_mut(&mut engine)
+        .load_lm_typo(
+            &crate::LmTypoCorrectionConfig {
+                enabled: true,
+                ngram: Some(crate::TypoNGramConfig {
+                    prefix: ngram,
+                    tokenizer,
+                    n: 2,
+                    discount: 0.75,
+                }),
+                max_steps: Some(0),
+                ..Default::default()
+            },
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+        )
+        .unwrap();
+    let envelope = |request_id, payload| protocol::Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id,
+        session_id: "typo".into(),
+        payload: Some(payload),
+        trace: Vec::new(),
+    };
+    engine.handle(envelope(
+        1,
+        Payload::StartSession(protocol::StartSession {
+            input_style: protocol::InputStyle::RomanToKana as i32,
+            surrounding_text: None,
+            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
+            custom_input_table: String::new(),
+        }),
+    ));
+    engine.handle(envelope(
+        2,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            text: "kana".into(),
+            ..Default::default()
+        }),
+    ));
+
+    let correction = engine.handle(envelope(
+        3,
+        Payload::RequestTypoCorrections(protocol::RequestTypoCorrections {}),
+    ));
+    let Payload::TypoCorrectionResponse(correction) = correction.payload.unwrap() else {
+        panic!("LM typo correction did not return its dedicated response");
+    };
+    assert_eq!(correction.candidates[0].corrected_input, "kana");
+    let expected_commit = correction.candidates[0].converted_text.clone();
+
+    let invalid = engine.handle(envelope(
+        4,
+        Payload::SelectTypoCorrection(protocol::SelectTypoCorrection {
+            index: correction.candidates.len() as u32,
+        }),
+    ));
+    assert!(matches!(invalid.payload, Some(Payload::ProtocolError(_))));
+    let stale = engine.handle(envelope(
+        5,
+        Payload::SelectTypoCorrection(protocol::SelectTypoCorrection { index: 0 }),
+    ));
+    assert!(matches!(stale.payload, Some(Payload::ProtocolError(_))));
+
+    engine.handle(envelope(
+        6,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            text: "kana".into(),
+            ..Default::default()
+        }),
+    ));
+    engine.handle(envelope(
+        7,
+        Payload::RequestTypoCorrections(protocol::RequestTypoCorrections {}),
+    ));
+    let selected = engine.handle(envelope(
+        8,
+        Payload::SelectTypoCorrection(protocol::SelectTypoCorrection { index: 0 }),
+    ));
+    let Payload::StateResponse(selected) = selected.payload.unwrap() else {
+        panic!("LM typo correction selection did not return state");
+    };
+    assert_eq!(selected.commit, expected_commit);
+    assert!(selected.consumed);
+    assert!(selected.reset);
+    assert!(selected.preedit.is_empty());
+}
+
+#[test]
+fn rejects_new_sessions_beyond_the_per_connection_limit() {
+    let mut engine = Engine::open(dictionary_root()).unwrap();
+    let start = |session_id: String, request_id: u64| protocol::Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id,
+        session_id,
+        payload: Some(Payload::StartSession(protocol::StartSession {
+            input_style: protocol::InputStyle::Direct as i32,
+            ..Default::default()
+        })),
+        trace: Vec::new(),
+    };
+
+    for index in 0..MAX_SESSIONS_PER_CONNECTION {
+        let reply = engine.handle(start(format!("session-{index}"), 1));
+        assert!(
+            matches!(reply.payload, Some(Payload::StateResponse(_))),
+            "session {index} was rejected below the limit"
+        );
+    }
+    let rejected = engine.handle(start("one-too-many".into(), 1));
+    assert!(
+        matches!(rejected.payload, Some(Payload::ProtocolError(error))
+            if error.code == Code::InvalidPayload as i32
+                && error.message.contains("session limit")),
+        "a new session above the limit must be an invalid payload"
+    );
+    let restarted = engine.handle(start("session-0".into(), 2));
+    assert!(
+        matches!(restarted.payload, Some(Payload::StateResponse(_))),
+        "restarting an existing session must not count against the limit"
+    );
+}

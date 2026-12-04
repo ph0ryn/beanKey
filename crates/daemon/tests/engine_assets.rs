@@ -1558,6 +1558,50 @@ fn does_not_offer_post_composition_predictions_in_the_desktop_ux() {
 }
 
 #[test]
+fn exposes_post_composition_emoji_predictions_from_the_engine_text_replacer() {
+    for (with_emoji, expected_emojis) in [(true, 3), (false, 0)] {
+        let mut engine = if with_emoji {
+            Engine::open_with_emoji(dictionary_root(), emoji_dictionary_path()).unwrap()
+        } else {
+            Engine::open(dictionary_root()).unwrap()
+        };
+        start_roman_session(&mut engine, 1);
+        let converted =
+            response(engine.handle(envelope(2, Payload::KeyEvent(key_event(0, "egao")))));
+        let smile = converted
+            .candidates
+            .iter()
+            .find(|candidate| candidate.text == "笑顔")
+            .expect("the emoji fixture must offer 笑顔")
+            .index;
+        let committed = response(engine.handle(envelope(
+            3,
+            Payload::SelectCandidate(protocol::SelectCandidate { index: smile }),
+        )));
+        assert_eq!(committed.commit, "笑顔");
+
+        let predictions = engine
+            .post_composition_predictions("session")
+            .expect("the committed session is active")
+            .unwrap();
+        let emojis = predictions
+            .iter()
+            .filter(|prediction| prediction.value == -3.0)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            emojis.len(),
+            expected_emojis,
+            "text replacer emoji predictions with_emoji={with_emoji}"
+        );
+        assert!(emojis.iter().all(|prediction| matches!(
+            &prediction.kind,
+            beankey_converter::PostPredictionKind::Additional { entries }
+                if entries.len() == 1 && entries[0].ruby == "エモジ"
+        )));
+    }
+}
+
+#[test]
 fn uses_a_json_user_dictionary_with_a_named_custom_input_table() {
     let resources = TempDir::new().unwrap();
     let user_dictionary = resources.path().join("user.json");

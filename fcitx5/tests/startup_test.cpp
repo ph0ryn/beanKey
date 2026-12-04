@@ -26,6 +26,7 @@
 #include <functional>
 #include <iostream>
 #include <string>
+#include <system_error>
 #include <thread>
 
 namespace {
@@ -174,8 +175,10 @@ int daemon(int argc, char **argv) {
   return valid ? 0 : 1;
 }
 
-bool startup(const std::filesystem::path &root, const std::string &xdgConfig,
-             const std::string &expected, const std::string &mode = "") {
+bool startup(const std::filesystem::path &root,
+             const std::filesystem::path &daemonPath,
+             const std::string &xdgConfig, const std::string &expected,
+             const std::string &mode = "") {
   const auto runtime = root / "runtime";
   std::filesystem::create_directories(runtime / "beankey");
   if (!mode.empty()) {
@@ -197,7 +200,15 @@ bool startup(const std::filesystem::path &root, const std::string &xdgConfig,
   bool valid = true;
   std::chrono::steady_clock::time_point shutdownBegin;
   {
-    fcitx::BeanKeyEngine engine(&instance);
+    fcitx::BeanKeyEngineOptions options;
+    options.daemonPath = daemonPath.string();
+    // The failure scenario exercises the deadline and retry backoff, so it can
+    // use a sub-second schedule instead of waiting for production timings.
+    const bool failure = mode == "failure";
+    options.startupTimeout = std::chrono::milliseconds(failure ? 250 : 5000);
+    options.startupPollInterval = std::chrono::milliseconds(failure ? 10 : 25);
+    options.startupRetryDelay = std::chrono::milliseconds(failure ? 100 : 1000);
+    fcitx::BeanKeyEngine engine(&instance, options);
     beankey::test::TestInputContext inputContext(instance.inputContextManager());
     inputContext.setCapabilityFlags(fcitx::CapabilityFlag::Preedit);
     fcitx::InputMethodEntry entry("beankey", "beanKey", "ja", "beankey");
@@ -230,8 +241,9 @@ bool startup(const std::filesystem::path &root, const std::string &xdgConfig,
       valid = report(runUntil(instance, [&] {
                        static_cast<void>(engine.ensureConnected());
                        return lineCount(runtime / "daemon-finished") >= 2;
-                     }, 33s) && lineCount(runtime / "launches") == 2 &&
-                         std::chrono::steady_clock::now() - begin >= 31s,
+                     }, 2s) && lineCount(runtime / "launches") == 2 &&
+                         std::chrono::steady_clock::now() - begin >= 350ms &&
+                         std::chrono::steady_clock::now() - begin < 1s,
                      "failed startup did not enforce deadline and retry backoff") &&
               valid;
     } else if (mode != "cancelled") {
@@ -350,7 +362,12 @@ int main(int argc, char **argv) {
     return 1;
   }
   const std::filesystem::path root = directory.data();
-  bool valid = startup(root / "system", "", BEANKEY_CONFIG_PATH);
+  std::error_code error;
+  const auto executable = std::filesystem::canonical("/proc/self/exe", error);
+  if (error) {
+    return 1;
+  }
+  bool valid = startup(root / "system", executable, "", BEANKEY_CONFIG_PATH);
   for (const auto &scenario : {"home", "xdg", "relative", "dangling"}) {
     const auto testRoot = root / scenario;
     const bool explicitXdg =
@@ -369,13 +386,17 @@ int main(int argc, char **argv) {
     const std::string xdg = explicitXdg ? configRoot.string()
                              : std::string(scenario) == "relative" ? "relative"
                                                                   : "";
-    valid = startup(testRoot, xdg, configFile.string()) && valid;
+    valid = startup(testRoot, executable, xdg, configFile.string()) && valid;
   }
-  valid = startup(root / "gated", "", BEANKEY_CONFIG_PATH, "gated") && valid;
+  valid = startup(root / "gated", executable, "", BEANKEY_CONFIG_PATH, "gated") &&
+          valid;
   if (valid) {
-    valid = startup(root / "cancelled", "", BEANKEY_CONFIG_PATH, "cancelled") &&
+    valid = startup(root / "cancelled", executable, "", BEANKEY_CONFIG_PATH,
+                    "cancelled") &&
             valid;
-    valid = startup(root / "failure", "", BEANKEY_CONFIG_PATH, "failure") && valid;
+    valid = startup(root / "failure", executable, "", BEANKEY_CONFIG_PATH,
+                    "failure") &&
+            valid;
   }
   std::filesystem::remove_all(root);
   return valid ? 0 : 1;

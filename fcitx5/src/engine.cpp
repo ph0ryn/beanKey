@@ -35,9 +35,6 @@ namespace {
 
 constexpr std::uint32_t kProtocolVersion = 1;
 constexpr std::uint32_t kCandidatePageSize = 9;
-constexpr auto kStartupTimeout = std::chrono::seconds(30);
-constexpr auto kStartupPollInterval = std::chrono::milliseconds(25);
-constexpr auto kStartupRetryDelay = std::chrono::seconds(1);
 
 std::atomic<std::uint64_t> nextSessionId{1};
 
@@ -611,8 +608,14 @@ beankey::v1::Envelope BeanKeyState::envelope() {
   return request;
 }
 
-BeanKeyEngine::BeanKeyEngine(Instance *instance)
-    : instance_(instance), runtimeRoot_(runtimeRootPath()),
+BeanKeyEngineOptions::BeanKeyEngineOptions()
+    : daemonPath(BEANKEY_DAEMON_PATH), startupTimeout(std::chrono::seconds(30)),
+      startupPollInterval(std::chrono::milliseconds(25)),
+      startupRetryDelay(std::chrono::seconds(1)) {}
+
+BeanKeyEngine::BeanKeyEngine(Instance *instance, BeanKeyEngineOptions options)
+    : instance_(instance), options_(std::move(options)),
+      runtimeRoot_(runtimeRootPath()),
       learningDirectory_(learningDirectoryPath()),
       client_(std::make_shared<beankey::Client>(socketPath(runtimeRoot_))),
       factory_([this](InputContext &inputContext) {
@@ -701,12 +704,13 @@ bool BeanKeyEngine::ensureConnected() {
   }
   preparing_ = true;
   // This waits only for Fcitx's intermediate launcher, not daemon readiness.
-  startProcess({BEANKEY_DAEMON_PATH, "--config", configFilePath(),
+  startProcess({options_.daemonPath, "--config", configFilePath(),
                 "--runtime-root", runtimeRoot_, "--learning-directory",
                 learningDirectory_});
   auto prepared = std::make_shared<beankey::Client>(socketPath(runtimeRoot_));
   preparationThread_ = std::jthread([this, prepared](std::stop_token stop) {
-    const auto deadline = std::chrono::steady_clock::now() + kStartupTimeout;
+    const auto deadline =
+        std::chrono::steady_clock::now() + options_.startupTimeout;
     bool ready = false;
     while (!stop.stop_requested() &&
            std::chrono::steady_clock::now() < deadline) {
@@ -714,7 +718,7 @@ bool BeanKeyEngine::ensureConnected() {
         ready = true;
         break;
       }
-      std::this_thread::sleep_for(kStartupPollInterval);
+      std::this_thread::sleep_for(options_.startupPollInterval);
     }
     if (!stop.stop_requested()) {
       preparationDispatcher_.schedule([this, prepared, ready] {
@@ -725,7 +729,8 @@ bool BeanKeyEngine::ensureConnected() {
           ++connectionGeneration_;
           retryAfter_ = {};
         } else {
-          retryAfter_ = std::chrono::steady_clock::now() + kStartupRetryDelay;
+          retryAfter_ =
+              std::chrono::steady_clock::now() + options_.startupRetryDelay;
         }
       });
     }

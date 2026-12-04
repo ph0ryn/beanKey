@@ -77,6 +77,12 @@ if(BUILD_TESTING)
   add_executable(beankey-macos-session-test tests/session_test.mm)
   target_compile_options(beankey-macos-session-test PRIVATE -Wall -Wextra -Werror)
   target_link_libraries(beankey-macos-session-test PRIVATE beankey-macos-input Threads::Threads)
+  # The headless target mocks IMKTextInput and avoids NSTextView/NSApplication,
+  # so it runs in CTest/CI without a WindowServer.
+  add_executable(beankey-macos-session-headless-test tests/session_headless_test.mm)
+  target_compile_options(beankey-macos-session-headless-test PRIVATE -Wall -Wextra -Werror)
+  target_link_libraries(beankey-macos-session-headless-test PRIVATE beankey-macos-input Threads::Threads)
+  add_test(NAME beankey-macos-session-headless COMMAND beankey-macos-session-headless-test)
   # AppKit integration requires a logged-in WindowServer; run outside Nix sandbox.
   option(BEANKEY_GUI_TESTS "Run AppKit integration tests in a desktop session" OFF)
   if(BEANKEY_GUI_TESTS)

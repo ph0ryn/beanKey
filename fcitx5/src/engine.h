@@ -23,6 +23,15 @@ class KeyEvent;
 
 class BeanKeyEngine;
 
+struct BeanKeyEngineOptions {
+  BeanKeyEngineOptions();
+
+  std::string daemonPath;
+  std::chrono::milliseconds startupTimeout;
+  std::chrono::milliseconds startupPollInterval;
+  std::chrono::milliseconds startupRetryDelay;
+};
+
 class BeanKeyState final : public InputContextProperty {
 public:
   BeanKeyState(InputContext *inputContext, BeanKeyEngine *engine);
@@ -73,7 +82,7 @@ private:
 
 class BeanKeyEngine final : public InputMethodEngineV2 {
 public:
-  explicit BeanKeyEngine(Instance *instance);
+  explicit BeanKeyEngine(Instance *instance, BeanKeyEngineOptions options = {});
   ~BeanKeyEngine() override;
 
   void activate(const InputMethodEntry &entry,
@@ -93,6 +102,7 @@ private:
   void syncLearningAction(InputContext *inputContext);
 
   Instance *instance_;
+  BeanKeyEngineOptions options_;
   std::string runtimeRoot_;
   std::string learningDirectory_;
   std::shared_ptr<beankey::Client> client_;

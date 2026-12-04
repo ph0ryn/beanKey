@@ -7,14 +7,15 @@ use std::sync::Arc;
 
 use beankey_converter::{
     Candidate as ConverterCandidate, ComposingCount as ConverterComposingCount, ComposingText,
-    ConversionResult, ConversionSession, DictionaryEntry, DictionaryError, DictionaryMetadata,
-    DictionaryStore, ForeignCompletionProvider, FormatReport, HunspellCompleter, HunspellError,
-    InputModifier, InputStyle as ConverterInputStyle, InputTable, InputTableId, InputTableRegistry,
-    KeyboardLanguage, LearningError, LearningMemory, LearningMode, LmTypoConfig, NGramError,
-    NGramLanguageModel, NormalConverter, PredictionMode, RequestOptions, SelectionError,
-    TextReplacer, TextReplacerError, TypoCorrectionMode, ZenzEvaluator, ZenzLanguageModel,
-    ZenzV3Config, ZenzVersionConfig, experimental_typo_correction, to_full_width, to_hiragana,
-    to_katakana,
+    ConversionResult, ConversionSession, DEFAULT_INFERENCE_LIMIT, DictionaryEntry, DictionaryError,
+    DictionaryMetadata, DictionaryStore, ForeignCompletionProvider, FormatReport,
+    HunspellCompleter, HunspellError, InputModifier, InputStyle as ConverterInputStyle, InputTable,
+    InputTableId, InputTableRegistry, KeyboardLanguage, LearningError, LearningMemory,
+    LearningMode, LmTypoConfig, NGramError, NGramLanguageModel, NormalConverter, PredictionMode,
+    RequestOptions, SelectionError, TextReplacer, TextReplacerError, TypoCorrectionMode,
+    ZenzConversionCache, ZenzConversionError, ZenzConversionOptions, ZenzEvaluator,
+    ZenzLanguageModel, ZenzV3Config, ZenzVersionConfig, convert, experimental_typo_correction,
+    to_full_width, to_hiragana, to_katakana,
 };
 use beankey_llama::LlamaError;
 use serde::Deserialize;
@@ -88,7 +89,7 @@ struct SessionState {
     lm_typo_available: bool,
     learning_available: bool,
     learning_writable: bool,
-    zenz_cache: zenz::ZenzConversionCache,
+    zenz_cache: ZenzConversionCache,
     unicode_input: String,
     input_language: InputLanguage,
 }
@@ -113,7 +114,7 @@ impl SessionState {
         self.backspace_correction = None;
         self.clear_presentation();
         self.typo_corrections.clear();
-        self.zenz_cache = zenz::ZenzConversionCache::default();
+        self.zenz_cache = ZenzConversionCache::default();
         self.unicode_input.clear();
     }
 }
@@ -330,7 +331,7 @@ impl Engine {
             zenz_evaluator: ZenzEvaluator::default(),
             zenz_version: ZenzVersionConfig::default(),
             zenz_rich_candidates: false,
-            zenz_inference_limit: zenz::DEFAULT_INFERENCE_LIMIT,
+            zenz_inference_limit: DEFAULT_INFERENCE_LIMIT,
             zenz_predictive_input: false,
             zenz_personalization: None,
             lm_typo_enabled: false,
@@ -353,7 +354,7 @@ impl Engine {
 
     pub fn open_with_zenz_model(
         dictionary_path: impl AsRef<Path>,
-        model: Box<dyn ZenzLanguageModel>,
+        model: Box<dyn ZenzLanguageModel + Send>,
     ) -> Result<Self, DictionaryError> {
         let mut engine = Self::open(dictionary_path)?;
         engine.zenz_model = Some(zenz::SharedZenzModel::new(model));
@@ -364,10 +365,21 @@ impl Engine {
         dictionary_path: impl AsRef<Path>,
         model_path: impl AsRef<Path>,
     ) -> Result<Self, EngineOpenError> {
-        Ok(Self::open_with_zenz_model(
-            dictionary_path,
-            Box::new(LlamaModel::load(model_path)?),
-        )?)
+        let mut engine = Self::open(dictionary_path)?;
+        engine.zenz_model = Some(zenz::SharedZenzModel::from_llama(LlamaModel::load(
+            model_path,
+        )?));
+        Ok(engine)
+    }
+
+    /// Requests cooperative cancellation of any in-flight Zenzai inference.
+    ///
+    /// A deadline or session reset can call this from another thread; the model
+    /// lock is never taken, so an active decode observes the abort flag.
+    pub fn cancel_zenz_inference(&self) {
+        if let Some(model) = &self.zenz_model {
+            model.cancel();
+        }
     }
 
     pub fn open_with_config(
@@ -753,7 +765,7 @@ impl Engine {
                         lm_typo_available: self.lm_typo_enabled,
                         learning_available: self.learning_available,
                         learning_writable: self.learning_writable,
-                        zenz_cache: zenz::ZenzConversionCache::default(),
+                        zenz_cache: ZenzConversionCache::default(),
                         unicode_input: String::new(),
                         input_language: InputLanguage::Japanese,
                     },
@@ -1765,84 +1777,55 @@ impl Engine {
         let converter = NormalConverter::new(&self.dictionary);
         let zenz_result =
             self.zenz_model
-                .as_mut()
-                .map(|model| -> Result<_, zenz::ZenzConversionError> {
+                .as_ref()
+                .map(|shared_model| -> Result<_, ZenzConversionError> {
                     let surrounding =
                         surrounding_with_left_context(&session.surrounding, left_context);
                     let version = version_with_context(&self.zenz_version, &surrounding);
-                    let evaluated_candidate = zenz::convert(
+                    let personalization = self
+                        .zenz_personalization
+                        .as_deref()
+                        .map(zenz::ZenzPersonalizationModels::request);
+                    // A cancellation requested before this request belongs to older work.
+                    shared_model.reset_cancellation();
+                    // One lock covers the whole neural conversion and prediction burst;
+                    // IPC and session finalization stay outside it.
+                    let mut model = shared_model.lock_scoped()?;
+                    let evaluated_candidate = convert(
                         &mut session.conversion,
                         &converter,
                         &self.tables,
-                        model,
+                        &mut model,
                         &mut self.zenz_evaluator,
                         &mut session.zenz_cache,
-                        zenz::ZenzConversionOptions {
+                        ZenzConversionOptions {
                             version: &version,
                             request_rich_candidates: self.zenz_rich_candidates
                                 || request_rich_candidates,
                             inference_limit: self.zenz_inference_limit,
-                            personalization: self.zenz_personalization.as_deref(),
+                            personalization,
                         },
                     )?;
                     let prediction_override = if self.zenz_predictive_input
                         && session.request_options.japanese_prediction != PredictionMode::Disabled
                     {
-                        Some(
-                            session
-                                .conversion
-                                .request_zenz_prediction(
-                                    &converter,
-                                    &self.tables,
-                                    model,
-                                    &version,
-                                    surrounding.left.as_deref().unwrap_or(""),
-                                    |prediction_session, model| {
-                                        let mut prediction_cache =
-                                            zenz::ZenzConversionCache::default();
-                                        zenz::convert(
-                                            prediction_session,
-                                            &converter,
-                                            &self.tables,
-                                            model,
-                                            &mut self.zenz_evaluator,
-                                            &mut prediction_cache,
-                                            zenz::ZenzConversionOptions {
-                                                version: &version,
-                                                request_rich_candidates: false,
-                                                inference_limit: self.zenz_inference_limit,
-                                                personalization: self
-                                                    .zenz_personalization
-                                                    .as_deref(),
-                                            },
-                                        )
-                                        .map_err(|error| match error {
-                                            zenz::ZenzConversionError::Dictionary(error) => {
-                                                beankey_converter::ZenzPredictionError::Dictionary(
-                                                    error,
-                                                )
-                                            }
-                                            zenz::ZenzConversionError::Inference(error) => {
-                                                beankey_converter::ZenzPredictionError::Inference(
-                                                    error,
-                                                )
-                                            }
-                                        })
-                                        .map(|_| ())
-                                    },
-                                )
-                                .map_err(|error| match error {
-                                    beankey_converter::ZenzPredictionError::Dictionary(error) => {
-                                        zenz::ZenzConversionError::Dictionary(error)
-                                    }
-                                    beankey_converter::ZenzPredictionError::Inference(error) => {
-                                        zenz::ZenzConversionError::Inference(error)
-                                    }
-                                })?,
-                        )
+                        Some(session.conversion.request_zenz_prediction(
+                            &converter,
+                            &self.tables,
+                            &mut model,
+                            &mut self.zenz_evaluator,
+                            surrounding.left.as_deref().unwrap_or(""),
+                            ZenzConversionOptions {
+                                version: &version,
+                                request_rich_candidates: false,
+                                inference_limit: self.zenz_inference_limit,
+                                personalization,
+                            },
+                        )?)
                     } else {
                         None
                     };
+                    drop(model);
                     let result = session
                         .conversion
                         .finalize_zenz_request_with_prediction_override(
@@ -1855,13 +1838,14 @@ impl Engine {
                 });
         let zenz_result = match zenz_result {
             Some(Ok(result)) => Some(result),
-            Some(Err(zenz::ZenzConversionError::Inference(error)))
-                if error.is_context_capacity_exceeded() =>
+            Some(Err(ZenzConversionError::Inference(error)))
+                if error.is_context_capacity_exceeded() || error.is_cancelled() =>
             {
-                // A model capacity limit is not a broken session. Discard partial
-                // neural drafts/constraints and regenerate from the full composition.
+                // A model capacity limit or a cancelled/deadline-expired inference is
+                // not a broken session. Discard partial neural drafts/constraints and
+                // regenerate from the full composition without retrying inference.
                 // The next request still tries inference (including personalization).
-                session.zenz_cache = zenz::ZenzConversionCache::default();
+                session.zenz_cache = ZenzConversionCache::default();
                 session.conversion.discard_zenz_inference_state();
                 None
             }

@@ -8,6 +8,10 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::foreign::{ForeignCompletionProvider, foreign_predictions};
 use crate::kana::{to_hiragana, to_katakana};
 use crate::lattice::{to_full_width, to_half_width};
+use crate::zenz::{
+    ZenzConversionCache, ZenzConversionError, ZenzConversionOptions, ZenzEvaluator,
+    convert_composing,
+};
 use crate::{
     Candidate, ComposingCount, ComposingText, ConversionContext, DictionaryEntry, DictionaryError,
     DictionaryMetadata, InputElement, InputModifier, InputPiece, InputStyle, InputTableRegistry,
@@ -196,12 +200,16 @@ impl ConversionSession {
         &self.candidates
     }
 
-    pub fn zenz_model_composing(&self) -> &ComposingText {
+    pub(crate) fn zenz_model_composing(&self) -> &ComposingText {
         self.full_composing.as_ref().unwrap_or(&self.composing)
     }
 
-    pub fn pending_zenz_suffix_count(&self, tables: &InputTableRegistry) -> usize {
-        predictive_input_source(self.zenz_model_composing(), tables).dropped_suffix_count
+    pub(crate) fn pending_zenz_suffix_count(
+        &self,
+        composing: &ComposingText,
+        tables: &InputTableRegistry,
+    ) -> usize {
+        predictive_input_source(composing, tables).dropped_suffix_count
     }
 
     /// Completes an applicable prediction's reading without committing it.
@@ -238,8 +246,16 @@ impl ConversionSession {
     }
 
     /// Preserves an accepted spelling ahead of the model's replaceable constraint.
-    pub fn constrain_zenz_prefix(&self, mut constraint: PrefixConstraint) -> PrefixConstraint {
-        let Some(candidate) = self.accepted_prediction() else {
+    pub fn constrain_zenz_prefix(&self, constraint: PrefixConstraint) -> PrefixConstraint {
+        self.constrain_zenz_prefix_for(&self.composing, constraint)
+    }
+
+    pub(crate) fn constrain_zenz_prefix_for(
+        &self,
+        composing: &ComposingText,
+        mut constraint: PrefixConstraint,
+    ) -> PrefixConstraint {
+        let Some(candidate) = self.accepted_prediction_for(composing) else {
             return constraint;
         };
         let bytes = candidate_dictionary_text(candidate).into_bytes();
@@ -256,8 +272,12 @@ impl ConversionSession {
     }
 
     fn accepted_prediction(&self) -> Option<&Candidate> {
+        self.accepted_prediction_for(&self.composing)
+    }
+
+    fn accepted_prediction_for(&self, composing: &ComposingText) -> Option<&Candidate> {
         self.accepted_prediction.as_ref().filter(|candidate| {
-            to_katakana(&self.composing.surface()).starts_with(&candidate_reading(candidate))
+            to_katakana(&composing.surface()).starts_with(&candidate_reading(candidate))
         })
     }
 
@@ -568,31 +588,37 @@ impl ConversionSession {
         n_best: usize,
         constraint: &PrefixConstraint,
     ) -> Result<&[Candidate], DictionaryError> {
-        let constraint = self.constrain_zenz_prefix(constraint.clone());
+        let candidates = self.zenz_draft(&self.composing, converter, tables, n_best, constraint)?;
+        self.candidates = candidates;
+        Ok(&self.candidates)
+    }
+
+    pub(crate) fn zenz_draft(
+        &self,
+        composing: &ComposingText,
+        converter: &NormalConverter<'_>,
+        tables: &InputTableRegistry,
+        n_best: usize,
+        constraint: &PrefixConstraint,
+    ) -> Result<Vec<Candidate>, DictionaryError> {
+        let constraint = self.constrain_zenz_prefix_for(composing, constraint.clone());
         let additional = self.additional_dictionary();
         let converter = converter.with_learning_memory(self.learning_memory.as_ref());
-        self.candidates = if constraint.is_empty() {
-            converter.convert_with_entries(
-                &self.composing,
-                tables,
-                n_best,
-                self.context,
-                &additional,
-            )?
+        if constraint.is_empty() {
+            converter.convert_with_entries(composing, tables, n_best, self.context, &additional)
         } else {
             converter.convert_with_entries_and_prefix_constraint(
-                &self.composing,
+                composing,
                 tables,
                 n_best,
                 self.context,
                 &additional,
                 &constraint,
-            )?
-        };
-        Ok(&self.candidates)
+            )
+        }
     }
 
-    pub fn set_zenz_candidates(&mut self, candidates: Vec<Candidate>) {
+    pub(crate) fn set_zenz_candidates(&mut self, candidates: Vec<Candidate>) {
         self.candidates = candidates;
     }
 
@@ -698,21 +724,15 @@ impl ConversionSession {
         Ok((predicted_text, source.dropped_suffix_count))
     }
 
-    pub fn request_zenz_prediction<F>(
+    pub fn request_zenz_prediction(
         &mut self,
         converter: &NormalConverter<'_>,
         tables: &InputTableRegistry,
         model: &mut dyn ZenzLanguageModel,
-        version: &ZenzVersionConfig,
+        evaluator: &mut ZenzEvaluator,
         left_context: &str,
-        mut evaluate_prediction: F,
-    ) -> Result<Vec<Candidate>, ZenzPredictionError>
-    where
-        F: FnMut(
-            &mut ConversionSession,
-            &mut dyn ZenzLanguageModel,
-        ) -> Result<(), ZenzPredictionError>,
-    {
+        options: ZenzConversionOptions<'_>,
+    ) -> Result<Vec<Candidate>, ZenzPredictionError> {
         let additional = self.additional_dictionary();
         let prefix_text = self.accepted_prediction().map(candidate_dictionary_text);
         let predictions =
@@ -720,8 +740,14 @@ impl ConversionSession {
         if !predictions.is_empty() {
             return Ok(predictions);
         }
-        let (predicted_text, suffix_count) =
-            self.predict_next_input_text(tables, model, version, left_context, 10, Some(3.0))?;
+        let (predicted_text, suffix_count) = self.predict_next_input_text(
+            tables,
+            model,
+            options.version,
+            left_context,
+            10,
+            Some(3.0),
+        )?;
         if predicted_text.is_empty() {
             return Ok(Vec::new());
         }
@@ -742,13 +768,11 @@ impl ConversionSession {
         }
         predicted.insert_str(&insert_text, input_style, tables);
         let consumed = self.composing.surface_graphemes().len();
-        let mut prediction_session = self.clone();
-        prediction_session.composing = predicted;
-        prediction_session.full_composing = None;
-        prediction_session.candidates.clear();
-        evaluate_prediction(&mut prediction_session, model)?;
-        Ok(prediction_session
-            .candidates
+        let mut cache = ZenzConversionCache::default();
+        let (_, candidates) = convert_composing(
+            self, &predicted, &predicted, converter, tables, model, evaluator, &mut cache, options,
+        )?;
+        Ok(candidates
             .into_iter()
             .map(|mut candidate| {
                 candidate.composing_count = ComposingCount::Surface(consumed);
@@ -1223,6 +1247,24 @@ impl From<DictionaryError> for ZenzPredictionError {
 impl From<ZenzInferenceError> for ZenzPredictionError {
     fn from(value: ZenzInferenceError) -> Self {
         Self::Inference(value)
+    }
+}
+
+impl From<ZenzConversionError> for ZenzPredictionError {
+    fn from(value: ZenzConversionError) -> Self {
+        match value {
+            ZenzConversionError::Dictionary(error) => Self::Dictionary(error),
+            ZenzConversionError::Inference(error) => Self::Inference(error),
+        }
+    }
+}
+
+impl From<ZenzPredictionError> for ZenzConversionError {
+    fn from(value: ZenzPredictionError) -> Self {
+        match value {
+            ZenzPredictionError::Dictionary(error) => Self::Dictionary(error),
+            ZenzPredictionError::Inference(error) => Self::Inference(error),
+        }
     }
 }
 

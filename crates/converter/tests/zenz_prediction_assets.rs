@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 
 use beankey_converter::{
-    ComposingCount, ConversionSession, DictionaryStore, InputStyle, InputTableRegistry,
-    NormalConverter, ZenzInferenceError, ZenzLanguageModel, ZenzVersionConfig,
+    ComposingCount, ConversionSession, DEFAULT_INFERENCE_LIMIT, DictionaryStore, InputStyle,
+    InputTableRegistry, NormalConverter, ZenzConversionOptions, ZenzEvaluator, ZenzInferenceError,
+    ZenzLanguageModel, ZenzVersionConfig,
 };
 
 struct PredictiveModel {
@@ -101,30 +102,25 @@ fn converts_generated_input_when_dictionary_prediction_is_empty() {
     let mut session = ConversionSession::new();
     let mut model = PredictiveModel { evaluations: 0 };
     session.insert_str("あいうえおかきくけこ", InputStyle::Direct, &tables);
-    let mut evaluated_prediction = false;
+    let mut evaluator = ZenzEvaluator::default();
 
     let predictions = session
         .request_zenz_prediction(
             &converter,
             &tables,
             &mut model,
-            &ZenzVersionConfig::default(),
+            &mut evaluator,
             "",
-            |session, _model| {
-                evaluated_prediction = true;
-                session.request_zenz_draft(
-                    &converter,
-                    &tables,
-                    1,
-                    &beankey_converter::PrefixConstraint::default(),
-                )?;
-                Ok(())
+            ZenzConversionOptions {
+                version: &ZenzVersionConfig::default(),
+                request_rich_candidates: false,
+                inference_limit: DEFAULT_INFERENCE_LIMIT,
+                personalization: None,
             },
         )
         .unwrap();
 
     assert!(!predictions.is_empty());
-    assert!(evaluated_prediction);
     assert!(model.evaluations > 0);
     assert_eq!(predictions[0].composing_count, ComposingCount::Surface(10));
 }

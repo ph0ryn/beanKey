@@ -43,10 +43,11 @@ pub use special::{special_candidates, typographical_candidates};
 pub use template::expand_templates;
 pub use text_replacer::{ReplacementCandidate, TextReplacer, TextReplacerError, TextSearchResult};
 pub use zenz::{
-    ALIGNMENT_SEPARATOR, AlternativeConstraint, CandidateEvaluation, FixedPrefix, PrefixConstraint,
-    TokenProbabilityModel, ZenzEvaluationRequest, ZenzEvaluator, ZenzInferenceError,
+    ALIGNMENT_SEPARATOR, AlternativeConstraint, CandidateEvaluation, DEFAULT_INFERENCE_LIMIT,
+    FixedPrefix, PrefixConstraint, TokenProbabilityModel, ZenzConversionCache, ZenzConversionError,
+    ZenzConversionOptions, ZenzEvaluationRequest, ZenzEvaluator, ZenzInferenceError,
     ZenzInferenceSequence, ZenzInputGenerationRequest, ZenzLanguageModel, ZenzPersonalization,
-    ZenzPromptBuilder, ZenzV2Config, ZenzV3Config, ZenzVersionConfig, evaluate_candidate,
+    ZenzPromptBuilder, ZenzV2Config, ZenzV3Config, ZenzVersionConfig, convert, evaluate_candidate,
     generate_next_input,
 };
 

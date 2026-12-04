@@ -8,6 +8,14 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::kana::{to_hiragana, to_katakana};
 use crate::{Candidate, DictionaryMetadata};
 
+mod conversion;
+
+pub(crate) use conversion::convert_composing;
+pub use conversion::{
+    DEFAULT_INFERENCE_LIMIT, ZenzConversionCache, ZenzConversionError, ZenzConversionOptions,
+    convert,
+};
+
 const INPUT_TAG: char = '\u{EE00}';
 const OUTPUT_TAG: char = '\u{EE01}';
 const CONTEXT_TAG: char = '\u{EE02}';
@@ -67,6 +75,15 @@ impl PrefixConstraint {
 
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty() && !self.has_eos
+    }
+
+    /// Returns whether a candidate's full text satisfies this prefix constraint.
+    pub fn is_satisfied_by(&self, text: &[u8]) -> bool {
+        if self.has_eos {
+            text == self.bytes
+        } else {
+            text.starts_with(&self.bytes)
+        }
     }
 }
 
@@ -229,11 +246,17 @@ impl ZenzPromptBuilder {
 pub enum ZenzInferenceError {
     Message(String),
     ContextCapacity { tokens: usize, capacity: usize },
+    Cancelled,
+    Poisoned,
 }
 
 impl ZenzInferenceError {
     pub fn is_context_capacity_exceeded(&self) -> bool {
         matches!(self, Self::ContextCapacity { .. })
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
     }
 }
 
@@ -245,13 +268,15 @@ impl fmt::Display for ZenzInferenceError {
                 formatter,
                 "inference requires {tokens} tokens, exceeding context capacity {capacity}"
             ),
+            Self::Cancelled => formatter.write_str("inference was cancelled"),
+            Self::Poisoned => formatter.write_str("model lock was poisoned by a previous panic"),
         }
     }
 }
 
 impl Error for ZenzInferenceError {}
 
-pub trait ZenzLanguageModel: Send {
+pub trait ZenzLanguageModel {
     fn vocabulary_size(&self) -> usize;
     fn eos_token(&self) -> i32;
     fn tokenize(&mut self, text: &str, add_special: bool) -> Result<Vec<i32>, ZenzInferenceError>;
@@ -296,6 +321,7 @@ pub trait TokenProbabilityModel {
     fn probabilities(&self, prefix: &[i32], vocabulary_size: usize) -> Option<Vec<f32>>;
 }
 
+#[derive(Clone, Copy)]
 pub struct ZenzPersonalization<'a> {
     pub alpha: f32,
     pub base: &'a dyn TokenProbabilityModel,

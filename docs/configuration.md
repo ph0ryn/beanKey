@@ -80,9 +80,9 @@ TOML の `[conversion]`、Nix の `settings.conversion` で入力方式と候補
 | --- | --- | --- | --- |
 | `input_style` | enum | `"roman_to_kana"` | 入力方式。`"direct"`, `"roman_to_kana"`, `"azik"`, `"kana_jis"`, `"kana_us"`, `"custom"` |
 | `custom_input_table` | string（省略可） | 未指定 | `input_style = "custom"` で既定として使うカスタム入力テーブル名 |
-| `custom_input_tables` | table | `{ }` | 入力テーブル名と JSON ファイルパスの対応 |
+| `custom_input_tables` | table | `{ }` | 入力テーブル名と TSV ファイルパスの対応 |
 | `keyboard_language` | enum | `"japanese"` | 外国語補完に使うキーボード言語。`"none"`, `"japanese"`, `"english_us"`, `"greek"` |
-| `n_best` | 正の整数 | `10` | 一度に要求する変換候補数 |
+| `n_best` | 1〜100 の整数 | `10` | 一度に要求する変換候補数 |
 | `japanese_prediction` | enum | `"disabled"` | 日本語予測の動作。`"automatic"`, `"manual"`, `"disabled"` |
 | `foreign_prediction` | enum | `"disabled"` | 英語・ギリシャ語予測の動作。`"automatic"`, `"manual"`, `"disabled"` |
 | `full_width_roman` | `bool` | `true` | 全角英数候補を生成 |
@@ -108,13 +108,13 @@ TOML の `[conversion]`、Nix の `settings.conversion` で入力方式と候補
 
 ### カスタム入力テーブルとユーザー辞書
 
-`input_style = "custom"` を使う場合は、`custom_input_tables` へ JSON ファイルを登録し、その名前を `custom_input_table` へ指定します。
+`input_style = "custom"` を使う場合は、`custom_input_tables` へ TSV ファイルを登録し、その名前を `custom_input_table` へ指定します。
 
 ```nix
 programs.beanKey.settings.conversion = {
   input_style = "custom";
   custom_input_table = "my-table";
-  custom_input_tables.my-table = "/home/me/.config/beankey/my-input-table.json";
+  custom_input_tables.my-table = "/home/me/.config/beankey/my-input-table.tsv";
   user_dictionary = "/home/me/.config/beankey/user.json";
   user_dictionary_directory = "/home/me/.local/share/azookey/user-dictionary";
 };
@@ -129,7 +129,7 @@ TOML の `[learning]`、Nix の `settings.learning` で候補選択の学習を�
 | キー | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
 | `mode` | enum | `"input_and_output"` | 学習データの読み書き方法。`"input_and_output"`（読み書き）、`"only_output"`（読み込みのみ）、`"nothing"`（読み書きなし） |
-| `max_count` | 0 以上の整数 | `65536` | 永続化する学習レコード数の上限 |
+| `max_count` | 整数 | `65536` | 永続化する学習レコード数の上限。`mode = "nothing"` のときのみ `0` を許容し、それ以外は `1` 以上 |
 
 ## Zenzai
 
@@ -163,22 +163,22 @@ TOML の `[lm_typo]`、Nix の `settings.lm_typo` で EfficientNGram による�
 | --- | --- | --- | --- |
 | `enabled` | `bool` | `false` | 言語モデル入力訂正を有効化 |
 | `ngram` | table（省略可） | 未指定 | 使用する EfficientNGram を明示指定する場合の設定。省略時は同梱の固定 n-gram と tokenizer を使用 |
-| `beam_size` | 正の整数 | `16` | 探索時のビーム幅 |
-| `top_k` | 正の整数 | `32` | 各ステップで探索する token 数の上限 |
-| `n_best` | 正の整数 | `3` | 返す入力訂正候補数 |
-| `max_steps` | 0 以上の整数（省略可） | 未指定 | decode step 数の上限。省略時は自動決定 |
+| `beam_size` | 1〜256 の整数 | `16` | 探索時のビーム幅 |
+| `top_k` | 1〜256 の整数 | `32` | 各ステップで探索する token 数の上限 |
+| `n_best` | 1〜64 の整数 | `3` | 返す入力訂正候補数 |
+| `max_steps` | 0〜128 の整数（省略可） | 未指定 | decode step 数の上限。省略時は自動決定 |
 | `substitution_cost` | 有限かつ 0 以上の浮動小数点数 | `2.0` | 文字置換の channel cost |
 | `deletion_cost` | 有限かつ 0 以上の浮動小数点数 | `3.0` | 文字削除の channel cost |
 | `transposition_cost` | 有限かつ 0 以上の浮動小数点数 | `2.0` | 隣接文字入れ替えの channel cost |
 
-`beam_size`、`top_k`、`n_best`、各 cost、および `ngram` の妥当性は `enabled = true` のときに検証します。`[lm_typo.ngram]` を明示する場合は 4 項目すべて必須です。
+`beam_size`、`top_k`、`n_best`、`max_steps`、各 cost、および `ngram` の妥当性は `enabled` の値にかかわらず常に検証します。`[lm_typo.ngram]` を明示する場合は 4 項目すべて必須です。
 
 | キー | 型 | 説明 |
 | --- | --- | --- |
 | `prefix` | パス文字列 | EfficientNGram ファイル群の prefix |
 | `tokenizer` | パス文字列 | 対応する tokenizer JSON のパス |
 | `n` | 2 以上の整数 | n-gram の次数 |
-| `discount` | 有限の浮動小数点数 | ディスカウント係数 |
+| `discount` | 0.0 以上 1.0 未満の有限の浮動小数点数 | ディスカウント係数 |
 
 ## 推論の固定プロファイル
 

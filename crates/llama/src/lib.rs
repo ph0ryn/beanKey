@@ -30,12 +30,54 @@ impl Drop for Context {
     }
 }
 
-struct Batch(sys::llama_batch);
+/// Fixed-capacity decode batch buffers owned by Rust.
+///
+/// `llama_batch_init` allocates its per-token sequence-ID pointers with
+/// unchecked `malloc` in C++, so a failed allocation leaves null inner pointers
+/// that decoding would dereference. Allocating every buffer in Rust keeps the
+/// capacity fixed, guarantees non-null pointers, and lets `Drop` release them
+/// without calling `llama_batch_free`.
+struct BatchStorage {
+    n_tokens: i32,
+    token: Box<[sys::llama_token]>,
+    pos: Box<[sys::llama_pos]>,
+    n_seq_id: Box<[i32]>,
+    seq_id_storage: Box<[sys::llama_seq_id]>,
+    seq_id_ptrs: Box<[*mut sys::llama_seq_id]>,
+    logits: Box<[i8]>,
+}
 
-impl Drop for Batch {
-    fn drop(&mut self) {
-        // SAFETY: The batch was allocated by llama_batch_init and is freed exactly once.
-        unsafe { sys::llama_batch_free(self.0) };
+impl BatchStorage {
+    fn new(capacity: usize) -> Self {
+        let mut seq_id_storage = vec![0; capacity].into_boxed_slice();
+        // Each row points at its own slot in the Rust-owned sequence-ID buffer,
+        // so the pointer array itself also stays fixed and non-null.
+        let seq_id_ptrs = seq_id_storage
+            .iter_mut()
+            .map(|id| id as *mut sys::llama_seq_id)
+            .collect();
+        Self {
+            n_tokens: 0,
+            token: vec![0; capacity].into_boxed_slice(),
+            pos: vec![0; capacity].into_boxed_slice(),
+            n_seq_id: vec![0; capacity].into_boxed_slice(),
+            seq_id_storage,
+            seq_id_ptrs,
+            logits: vec![0; capacity].into_boxed_slice(),
+        }
+    }
+
+    /// Borrowed C view over the fixed buffers for one `llama_decode` call.
+    fn as_batch(&mut self) -> sys::llama_batch {
+        sys::llama_batch {
+            n_tokens: self.n_tokens,
+            token: self.token.as_mut_ptr(),
+            embd: std::ptr::null_mut(),
+            pos: self.pos.as_mut_ptr(),
+            n_seq_id: self.n_seq_id.as_mut_ptr(),
+            seq_id: self.seq_id_ptrs.as_mut_ptr(),
+            logits: self.logits.as_mut_ptr(),
+        }
     }
 }
 
@@ -130,9 +172,10 @@ unsafe extern "C" fn abort_callback(data: *mut c_void) -> bool {
 }
 
 pub struct LlamaContext {
-    // Fields are dropped in declaration order: batch, context, model, then the cancellation flag.
-    // The flag must outlive `context` because llama.cpp keeps its pointer until `llama_free`.
-    batch: Batch,
+    // Fields are dropped in declaration order: batch buffers, context, model, then the
+    // cancellation flag. The flag must outlive `context` because llama.cpp keeps its
+    // pointer until `llama_free`.
+    batch: BatchStorage,
     context: Context,
     _model: Model,
     vocabulary: NonNull<sys::llama_vocab>,
@@ -240,20 +283,9 @@ impl LlamaContext {
                 LlamaError::Load("llama.cpp could not create the inference context".into())
             })?,
         );
-        // SAFETY: The batch owns token/position/logit buffers for the fixed context limit, with one
-        // sequence ID per token. It is freed exactly once by Batch::drop.
-        let batch = Batch(unsafe { sys::llama_batch_init(CONTEXT_TOKEN_LIMIT as c_int, 0, 1) });
-        if batch.0.token.is_null()
-            || batch.0.pos.is_null()
-            || batch.0.n_seq_id.is_null()
-            || batch.0.seq_id.is_null()
-            || batch.0.logits.is_null()
-        {
-            // Dropping `batch` frees whichever buffers did get allocated.
-            return Err(LlamaError::Load(
-                "llama.cpp could not allocate the decode batch".into(),
-            ));
-        }
+        // Fixed Rust-owned batch storage: one token, position, sequence-ID count,
+        // sequence ID and logit slot per context token.
+        let batch = BatchStorage::new(CONTEXT_TOKEN_LIMIT);
         Ok(Self {
             batch,
             context,
@@ -405,8 +437,9 @@ impl LlamaContext {
         let memory = NonNull::new(unsafe { sys::llama_get_memory(self.context.0.as_ptr()) })
             .ok_or(LlamaError::Decode(-1))?;
         // SAFETY: The context uniquely owns its memory and batch. Token positions and batch indices
-        // are bounded by CONTEXT_TOKEN_LIMIT; each allocated batch row holds one sequence ID. The
-        // destination logit slice has exactly the requested rows times the validated vocabulary size.
+        // are bounded by CONTEXT_TOKEN_LIMIT; each fixed batch row holds one sequence ID in
+        // Rust-owned storage. The destination logit slice has exactly the requested rows times the
+        // validated vocabulary size.
         unsafe {
             if self.cancellation.is_cancelled() {
                 self.remove_sequence(memory, sequence.index());
@@ -438,7 +471,8 @@ impl LlamaContext {
                 return Err(LlamaError::Aborted);
             }
             self.fill_batch(tokens, start_index, sequence_id, plan.cached_prefix_count);
-            let mut decode_result = sys::llama_decode(self.context.0.as_ptr(), self.batch.0);
+            let mut decode_result =
+                sys::llama_decode(self.context.0.as_ptr(), self.batch.as_batch());
             if decode_result == 1 {
                 // Unified KV memory is shared by both sequences, so a full cache can reject a batch
                 // that would fit on its own. Drop both sequences and retry once from token zero.
@@ -448,7 +482,7 @@ impl LlamaContext {
                     self.remove_sequence(memory, sequence.index());
                     return Err(LlamaError::Aborted);
                 }
-                decode_result = sys::llama_decode(self.context.0.as_ptr(), self.batch.0);
+                decode_result = sys::llama_decode(self.context.0.as_ptr(), self.batch.as_batch());
             }
             if decode_result == 2 || self.cancellation.is_cancelled() {
                 // Metal cannot stop mid-decode, so the inter-call flag check turns a completed decode
@@ -491,29 +525,27 @@ impl LlamaContext {
         Ok(logits)
     }
 
-    /// # Safety
+    /// Fills the fixed-capacity Rust batch for the requested token range.
     ///
-    /// `memory` must belong to the live context and the batch buffers must hold `tokens.len()` rows.
-    unsafe fn fill_batch(
+    /// `tokens.len()` is already bounded by [`CONTEXT_TOKEN_LIMIT`].
+    fn fill_batch(
         &mut self,
         tokens: &[i32],
         start_index: usize,
         sequence_id: i32,
         cached_prefix_count: usize,
     ) {
-        let batch = &mut self.batch.0;
+        let batch = &mut self.batch;
         batch.n_tokens = 0;
         for (index, token) in tokens.iter().enumerate().skip(cached_prefix_count) {
             let batch_index = batch.n_tokens as usize;
-            // SAFETY: The batch was allocated for CONTEXT_TOKEN_LIMIT tokens, one sequence ID per
-            // token, and this loop never adds more rows than `tokens.len()`.
-            unsafe {
-                *batch.token.add(batch_index) = *token;
-                *batch.pos.add(batch_index) = index as i32;
-                *batch.n_seq_id.add(batch_index) = 1;
-                **batch.seq_id.add(batch_index) = sequence_id;
-                *batch.logits.add(batch_index) = i8::from(index >= start_index);
-            }
+            batch.token[batch_index] = *token;
+            batch.pos[batch_index] = index as sys::llama_pos;
+            batch.n_seq_id[batch_index] = 1;
+            // The pointer array is fixed at construction and every row points at
+            // its own slot in this Rust-owned buffer.
+            batch.seq_id_storage[batch_index] = sequence_id;
+            batch.logits[batch_index] = i8::from(index >= start_index);
             batch.n_tokens += 1;
         }
     }
@@ -627,5 +659,22 @@ mod tests {
         assert_eq!(common_prefix_count(&[1, 2, 3], &[1, 2, 4]), 2);
         assert_eq!(common_prefix_count(&[1, 2], &[1, 2, 3]), 2);
         assert_eq!(common_prefix_count(&[1], &[2]), 0);
+    }
+
+    #[test]
+    fn batch_storage_exposes_non_null_fixed_buffers() {
+        let mut storage = BatchStorage::new(CONTEXT_TOKEN_LIMIT);
+        let batch = storage.as_batch();
+        assert_eq!(batch.n_tokens, 0);
+        assert!(batch.embd.is_null());
+        assert!(!batch.token.is_null());
+        assert!(!batch.pos.is_null());
+        assert!(!batch.n_seq_id.is_null());
+        assert!(!batch.seq_id.is_null());
+        assert!(!batch.logits.is_null());
+        for index in 0..CONTEXT_TOKEN_LIMIT {
+            // SAFETY: `seq_id` holds exactly CONTEXT_TOKEN_LIMIT pointers.
+            assert!(!unsafe { *batch.seq_id.add(index) }.is_null());
+        }
     }
 }

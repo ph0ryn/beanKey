@@ -11,7 +11,9 @@ use super::resources::{
     DESKTOP_GENERAL_MID, DESKTOP_PROPER_NOUN_CID, DESKTOP_USER_DICTIONARY_VALUE, SharedResources,
     default_user_dictionary, desktop_dynamic_shortcuts,
 };
-use super::session::{InputMode, SessionState, SurroundingContext, suffix_edit_prediction};
+use super::session::{
+    DisplayCandidate, InputMode, SessionState, SurroundingContext, suffix_edit_prediction,
+};
 use super::*;
 use crate::protocol::envelope::Body;
 use crate::protocol::protocol_error::Code;
@@ -1533,4 +1535,180 @@ fn rejects_new_sessions_beyond_the_per_connection_limit() {
         reply(restarted).is_ok(),
         "restarting an existing session must not count against the limit"
     );
+}
+
+#[test]
+fn sequential_session_lifecycles_reclaim_the_per_connection_limit() {
+    let mut engine = Engine::open(dictionary_root()).unwrap();
+    for index in 0..(MAX_SESSIONS_PER_CONNECTION + 6) {
+        let session_id = format!("sequential-{index}");
+        let started = reply(engine.handle(envelope(
+            1,
+            &session_id,
+            Payload::StartSession(protocol::StartSession::default()),
+        )));
+        assert!(started.is_ok(), "sequential session {index} was rejected");
+        let ended = reply(engine.handle(envelope(
+            2,
+            &session_id,
+            Payload::EndSession(protocol::EndSession::default()),
+        )));
+        assert!(ended.is_ok(), "sequential session {index} could not end");
+    }
+    assert!(engine.sessions.is_empty());
+}
+
+#[test]
+fn rejects_requests_for_an_ended_session_id() {
+    let mut engine = Engine::open(dictionary_root()).unwrap();
+    let request = |request_id, payload| envelope(request_id, "ended-session", payload);
+    assert!(
+        reply(engine.handle(request(
+            1,
+            Payload::StartSession(protocol::StartSession::default()),
+        )))
+        .is_ok()
+    );
+    assert!(
+        reply(engine.handle(request(
+            2,
+            Payload::EndSession(protocol::EndSession::default()),
+        )))
+        .is_ok()
+    );
+
+    let error = reply(engine.handle(request(
+        3,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            input: "a".into(),
+            ..Default::default()
+        }),
+    )))
+    .expect_err("an ended session must no longer accept requests");
+    assert_eq!(error.code, Code::UnknownSession as i32);
+}
+
+#[test]
+fn end_session_commits_the_highlighted_selection_from_typo_mode() {
+    let mut engine = Engine::open(dictionary_root()).unwrap();
+    let request = |request_id, payload| envelope(request_id, "typo-end", payload);
+    assert!(
+        reply(engine.handle(request(
+            1,
+            Payload::StartSession(protocol::StartSession::default()),
+        )))
+        .is_ok()
+    );
+    assert!(
+        reply(engine.handle(request(
+            2,
+            Payload::KeyEvent(protocol::KeyEvent {
+                action: protocol::UserAction::Input as i32,
+                input: "shikai".into(),
+                ..Default::default()
+            }),
+        )))
+        .is_ok()
+    );
+    // Down leaves Composing and enters Selecting even with live conversion off.
+    assert!(
+        reply(engine.handle(request(
+            3,
+            Payload::KeyEvent(protocol::KeyEvent {
+                action: protocol::UserAction::Down as i32,
+                ..Default::default()
+            }),
+        )))
+        .is_ok()
+    );
+
+    let session = engine.sessions.get_mut("typo-end").unwrap();
+    assert_eq!(session.input_mode, InputMode::Selecting);
+    let mut candidate = session.display_candidates[0].candidate.clone();
+    candidate.text = "司会".into();
+    session.display_candidates = vec![DisplayCandidate {
+        candidate,
+        remainder: "です".into(),
+        annotation: String::new(),
+    }];
+    session.selected_candidate = 0;
+    session.begin_typo_correction(vec![typo_candidate(0)]);
+    assert_eq!(session.typo_return_mode, InputMode::Selecting);
+    assert_eq!(session.input_mode, InputMode::TypoCorrection);
+
+    let state = reply(engine.handle(request(
+        4,
+        Payload::EndSession(protocol::EndSession {
+            commit_composition: true,
+        }),
+    )))
+    .expect("EndSession must commit the displayed preedit");
+    assert_eq!(state.commit, "司会です");
+    assert!(state.consumed);
+    assert!(state.reset);
+    assert!(!engine.sessions.contains_key("typo-end"));
+}
+
+#[test]
+fn end_session_preserves_the_commit_when_the_learning_flush_fails() {
+    let learning_directory = tempfile::tempdir().unwrap();
+    let mut engine = Engine::open(dictionary_root()).unwrap();
+    resources_mut(&mut engine)
+        .load_learning(learning_directory.path(), &LearningConfig::default())
+        .unwrap();
+    let request = |request_id, payload| envelope(request_id, "learning-flush", payload);
+    assert!(
+        reply(engine.handle(request(
+            1,
+            Payload::StartSession(protocol::StartSession::default()),
+        )))
+        .is_ok()
+    );
+    let converted = reply(engine.handle(request(
+        2,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            input: "shikai".into(),
+            ..Default::default()
+        }),
+    )))
+    .expect("input must convert");
+    let index = converted
+        .candidates
+        .iter()
+        .find(|candidate| candidate.text == "司会")
+        .expect("the fixed dictionary must offer 司会")
+        .index;
+    assert!(
+        reply(engine.handle(request(
+            3,
+            Payload::SelectCandidate(protocol::SelectCandidate { index }),
+        )))
+        .is_ok()
+    );
+    let composed = reply(engine.handle(request(
+        4,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            input: "ねこ".into(),
+            ..Default::default()
+        }),
+    )))
+    .expect("input must compose");
+    assert_eq!(composed.preedit, "ねこ");
+
+    // Removing the learning directory makes the deferred flush fail while the
+    // session still holds the committed text.
+    std::fs::remove_dir_all(learning_directory.path()).unwrap();
+    let state = reply(engine.handle(request(
+        5,
+        Payload::EndSession(protocol::EndSession {
+            commit_composition: true,
+        }),
+    )))
+    .expect("the committed text must survive a failed learning flush");
+    assert_eq!(state.commit, "ねこ");
+    assert!(state.consumed);
+    assert!(!engine.sessions.contains_key("learning-flush"));
 }

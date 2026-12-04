@@ -12,10 +12,10 @@ use std::sync::Arc;
 
 use beankey_converter::{
     Candidate as ConverterCandidate, ComposingText, ConversionSession, DictionaryError,
-    InputStyle as ConverterInputStyle, LmTypoCandidate, NormalConverter, PostCompositionPrediction,
-    PostCompositionPredictor, PredictionMode, RequestOptions, SelectionError, ZenzConversionCache,
-    ZenzConversionError, ZenzConversionOptions, ZenzEvaluator, ZenzLanguageModel,
-    ZenzVersionConfig, convert, experimental_typo_correction, to_hiragana,
+    InputStyle as ConverterInputStyle, InputTableRegistry, LmTypoCandidate, NormalConverter,
+    PostCompositionPrediction, PostCompositionPredictor, PredictionMode, RequestOptions,
+    SelectionError, ZenzConversionCache, ZenzConversionError, ZenzConversionOptions, ZenzEvaluator,
+    ZenzLanguageModel, ZenzVersionConfig, convert, experimental_typo_correction, to_hiragana,
 };
 
 use crate::config::{DaemonConfig, LearningConfig};
@@ -35,8 +35,8 @@ use self::protocol_adapter::{make_state, protocol_error, state_envelope};
 use self::resources::SharedResources;
 use self::session::{
     DisplayCandidate, InputLanguage, InputMode, SessionRequestResult, SessionState,
-    current_marked_text, input_prediction, insert_event, reveal_additional_candidate,
-    selection_number, suffix_edit_prediction,
+    current_marked_text, input_prediction, insert_event, lifecycle_commit_text,
+    reveal_additional_candidate, selection_number, suffix_edit_prediction,
 };
 
 /// Practical upper bound for sessions carried by one frontend connection.
@@ -44,6 +44,9 @@ const MAX_SESSIONS_PER_CONNECTION: usize = 64;
 
 pub struct Engine {
     resources: Arc<SharedResources>,
+    /// Active sessions carried by this connection. `EndSession` removes the
+    /// entry instead of only resetting it, so the per-connection limit counts
+    /// live sessions and an ended ID becomes unknown.
     sessions: HashMap<String, SessionState>,
     zenz_evaluator: ZenzEvaluator,
 }
@@ -379,29 +382,13 @@ impl Engine {
             resources: &*resources,
             zenz_evaluator,
         };
+        let mut retire = false;
         let response = match request {
             Payload::EndSession(end) => {
-                let commit = if end.commit_composition {
-                    current_marked_text(session, &resources.tables)
-                } else {
-                    String::new()
-                };
-                if let Err(error) = session.conversion.commit_learning() {
-                    session.reset();
-                    return protocol_error(
-                        request_id,
-                        session_id,
-                        Code::Internal,
-                        format!("learning memory commit failed: {error}"),
-                    );
-                }
-                let consumed = !commit.is_empty();
-                session.reset();
-                return state_envelope(
-                    request_id,
-                    session_id,
-                    make_state(session, consumed, commit, true),
-                );
+                // Ending always retires the registry entry, including when the
+                // learning flush fails: the frontend is done with this ID.
+                retire = true;
+                Self::end_session(session, end.commit_composition, &resources.tables)
             }
             Payload::RequestTypoCorrections(_) => {
                 match context.request_typo_corrections(session, session.conversion.composing()) {
@@ -459,8 +446,7 @@ impl Engine {
                 context.reset_learning(session)
             }
             Payload::CommitComposition(_) => {
-                session.exit_typo_correction();
-                let commit = current_marked_text(session, &resources.tables);
+                let commit = lifecycle_commit_text(session, &resources.tables);
                 let consumed = !commit.is_empty();
                 session.reset();
                 Ok(make_state(session, consumed, commit, true))
@@ -469,13 +455,49 @@ impl Engine {
                 Err((Code::InvalidPayload, "invalid session request".into()))
             }
         };
+        if response.is_err() && !retire {
+            // Failures other than EndSession keep the session so the frontend
+            // can retry; only EndSession releases the registry slot.
+            session.reset();
+        }
+        if retire {
+            // The ID is unknown from now on and the slot is reclaimed for a
+            // later StartSession.
+            sessions.remove(&session_id);
+        }
         match response {
             Ok(response) => state_envelope(request_id, session_id, response),
-            Err((code, message)) => {
-                session.reset();
-                protocol_error(request_id, session_id, code, message)
-            }
+            Err((code, message)) => protocol_error(request_id, session_id, code, message),
         }
+    }
+
+    /// Ends one session, preserving any committed text even when the learning
+    /// flush fails.
+    fn end_session(
+        session: &mut SessionState,
+        commit_composition: bool,
+        tables: &InputTableRegistry,
+    ) -> SessionRequestResult<protocol::StateResponse> {
+        let commit = if commit_composition {
+            lifecycle_commit_text(session, tables)
+        } else {
+            String::new()
+        };
+        let learning = session.conversion.commit_learning();
+        let consumed = !commit.is_empty();
+        session.reset();
+        if let Err(error) = learning {
+            if commit.is_empty() {
+                return Err((
+                    Code::Internal,
+                    format!("learning memory commit failed: {error}"),
+                ));
+            }
+            // The application must still receive the text the user committed;
+            // dropping it here would silently lose input.
+            eprintln!("beankey-daemon: learning memory commit failed on session end: {error}");
+        }
+        Ok(make_state(session, consumed, commit, true))
     }
 }
 
@@ -1326,8 +1348,9 @@ impl SessionContext<'_> {
                     .zenz_personalization
                     .as_deref()
                     .map(zenz::ZenzPersonalizationModels::request);
-                // A cancellation requested before this request belongs to older work.
-                shared_model.reset_cancellation();
+                // `lock_scoped` resets stale cancellation after it owns the
+                // model exclusively; resetting here would let a queued request
+                // clear a cancellation meant for the active decode.
                 // One lock covers the whole neural conversion and prediction burst;
                 // IPC and session finalization stay outside it.
                 let mut model = shared_model.lock_scoped()?;

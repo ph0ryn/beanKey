@@ -126,11 +126,15 @@ impl SharedZenzModel {
     /// Callers must drop the guard before session state changes or IPC so the
     /// shared model is not serialized behind unrelated work.
     pub(crate) fn lock_scoped(&self) -> Result<ZenzModelBurst<'_>, ZenzInferenceError> {
-        self.check_cancelled()?;
         let model = self
             .model
             .lock()
             .map_err(|_| ZenzInferenceError::Poisoned)?;
+        // A cancellation requested before this burst belongs to older work, so
+        // clear it once this burst owns the model exclusively. Clearing before
+        // the lock would let a queued request erase a cancellation that the
+        // active burst is about to observe.
+        self.reset_cancellation();
         Ok(ZenzModelBurst {
             shared: self,
             model,
@@ -375,6 +379,39 @@ mod tests {
 
         drop(burst);
         assert!(model.model.try_lock().is_ok());
+    }
+
+    #[test]
+    fn queued_burst_does_not_clear_the_active_burst_cancellation() {
+        let model = SharedZenzModel::new(Box::new(CountingModel::default()));
+        let queued_model = model.clone();
+        let mut active = model.lock_scoped().unwrap();
+        // The active burst is cancelled while it still owns the model lock.
+        model.cancel();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let queued = scope.spawn(move || {
+                entered_tx.send(()).unwrap();
+                // Blocks on the mutex until the active burst releases it.
+                queued_model.lock_scoped().map(|_| ())
+            });
+            entered_rx.recv().unwrap();
+            // Give a caller that clears the flag before locking time to reach
+            // that point; the fix must not clear it until it owns the lock.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            assert_eq!(
+                active.tokenize("x", false).unwrap_err(),
+                ZenzInferenceError::Cancelled,
+                "a queued request must not clear the active request's cancellation"
+            );
+
+            drop(active);
+            assert!(
+                queued.join().unwrap().is_ok(),
+                "the queued burst must start fresh once it owns the model"
+            );
+        });
     }
 
     #[test]

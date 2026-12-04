@@ -182,6 +182,19 @@ pub(super) fn selection_number(text: &str) -> Option<usize> {
         .map(|number| number as usize)
 }
 
+/// Text displayed at a commit boundary that ends or empties the composition.
+///
+/// A typo session presents its underlying mode, so restore that mode before
+/// reading the marked text; otherwise the commit falls back to the live
+/// candidate or the raw reading instead of the highlighted selection.
+pub(super) fn lifecycle_commit_text(
+    session: &mut SessionState,
+    tables: &InputTableRegistry,
+) -> String {
+    session.exit_typo_correction();
+    current_marked_text(session, tables)
+}
+
 pub(super) fn current_marked_text(session: &SessionState, _tables: &InputTableRegistry) -> String {
     if session.input_mode == InputMode::Previewing {
         return session

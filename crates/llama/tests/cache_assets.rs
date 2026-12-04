@@ -13,6 +13,18 @@ fn fixed_context() -> LlamaContext {
     LlamaContext::load(model).unwrap()
 }
 
+fn long_tokens(context: &LlamaContext, prompt: &str) -> Vec<i32> {
+    let mut tokens = context.tokenize(prompt, true).unwrap();
+    let continuation = context.tokenize(prompt, false).unwrap();
+    assert!(!continuation.is_empty());
+    // Two such sequences do not fit together in the unified KV cache.
+    while tokens.len() <= CONTEXT_TOKEN_LIMIT / 2 {
+        tokens.extend_from_slice(&continuation);
+    }
+    assert!(tokens.len() <= CONTEXT_TOKEN_LIMIT);
+    tokens
+}
+
 fn top_token(values: &[f32]) -> usize {
     values
         .iter()
@@ -144,7 +156,7 @@ fn oversized_requests_preserve_the_context_for_shorter_input() {
 }
 
 #[test]
-fn native_decode_failures_clear_only_the_failed_sequence() {
+fn invalid_tokens_are_rejected_before_kv_mutation() {
     for (sequence, other_sequence) in [
         (LlamaSequence::Evaluation, LlamaSequence::InputPrediction),
         (LlamaSequence::InputPrediction, LlamaSequence::Evaluation),
@@ -158,34 +170,160 @@ fn native_decode_failures_clear_only_the_failed_sequence() {
         let last_index = other_tokens.len() - 1;
 
         for invalid_token in [-1, vocabulary_size as i32, i32::MAX] {
-            // Copy the other sequence's cached prefix, then make the native decoder reject the
-            // final token. This must clear only the failed destination, including its copied prefix.
+            // Validation must reject before any KV removal or prefix copy.
             let mut invalid_tokens = other_tokens.clone();
             invalid_tokens[last_index] = invalid_token;
             assert_eq!(
                 context.logits(&invalid_tokens, last_index, sequence),
-                Err(LlamaError::Decode(-1))
+                Err(LlamaError::InvalidToken(invalid_token))
             );
 
-            // Reuse, rather than rebuild, the surviving sequence's prefix to observe its intact KV.
+            // Both sequences keep their intact KV state, including their cached prefixes.
             let other_after = context
                 .logits(&other_tokens, last_index, other_sequence)
                 .unwrap();
             assert_token_predictions(
-                "unaffected sequence after native decode rejection",
+                "unaffected sequence after invalid token rejection",
                 &other_after,
                 &other_before[last_index * vocabulary_size..],
                 vocabulary_size,
             );
             let recovered = context.logits(&tokens, 0, sequence).unwrap();
             assert_token_predictions(
-                "failed sequence after native decode recovery",
+                "target sequence after invalid token rejection",
                 &recovered,
                 &before,
                 vocabulary_size,
             );
         }
     }
+}
+
+#[test]
+fn cooperative_cancellation_aborts_only_the_target_sequence() {
+    let mut context = fixed_context();
+    let vocabulary_size = context.vocabulary_size();
+    let tokens = context.tokenize(PROMPTS[0], true).unwrap();
+    let other_tokens = context.tokenize(PROMPTS[1], true).unwrap();
+    let before = context
+        .logits(&tokens, 0, LlamaSequence::Evaluation)
+        .unwrap();
+    let other_before = context
+        .logits(&other_tokens, 0, LlamaSequence::InputPrediction)
+        .unwrap();
+
+    let cancellation = context.cancellation_flag();
+    cancellation.cancel();
+    assert_eq!(
+        context.logits(&tokens, 0, LlamaSequence::Evaluation),
+        Err(LlamaError::Aborted)
+    );
+    cancellation.reset();
+
+    // Cancelling one request must leave the other sequence's cached KV reusable.
+    let last_index = other_tokens.len() - 1;
+    let other_after = context
+        .logits(&other_tokens, last_index, LlamaSequence::InputPrediction)
+        .unwrap();
+    assert_token_predictions(
+        "unaffected sequence after cooperative cancellation",
+        &other_after,
+        &other_before[last_index * vocabulary_size..],
+        vocabulary_size,
+    );
+    let recovered = context
+        .logits(&tokens, 0, LlamaSequence::Evaluation)
+        .unwrap();
+    assert_token_predictions(
+        "target sequence after cooperative cancellation",
+        &recovered,
+        &before,
+        vocabulary_size,
+    );
+}
+
+#[test]
+fn prefix_cached_decoding_matches_cold_decode_across_ubatches() {
+    let mut context = fixed_context();
+    let vocabulary_size = context.vocabulary_size();
+    let tokens = long_tokens(&context, PROMPTS[2]);
+    let requested_rows = CONTEXT_TOKEN_LIMIT / 8 + 1; // one more row than the 64-token ubatch
+    assert!(requested_rows > 64);
+    let start_index = tokens.len() - requested_rows;
+    assert!(start_index > 0);
+
+    // Warm the sequence's own KV prefix, then request output rows that span two ubatches.
+    context
+        .logits(&tokens, tokens.len() - 1, LlamaSequence::Evaluation)
+        .unwrap();
+    let cached = context
+        .logits(&tokens, start_index, LlamaSequence::Evaluation)
+        .unwrap();
+    assert_eq!(cached.len(), requested_rows * vocabulary_size);
+
+    let mut reference = fixed_context();
+    let cold = reference
+        .logits(&tokens, start_index, LlamaSequence::Evaluation)
+        .unwrap();
+    let variation = assert_token_predictions(
+        "prefix-cached multi-ubatch decoding",
+        &cached,
+        &cold,
+        vocabulary_size,
+    );
+    assert!(
+        variation < 0.05,
+        "prefix-cached multi-ubatch decoding changed the distribution by {variation}"
+    );
+}
+
+#[test]
+fn unified_kv_eviction_cold_retries_and_keeps_decoding() {
+    let mut context = fixed_context();
+    let vocabulary_size = context.vocabulary_size();
+    let first = long_tokens(&context, PROMPTS[0]);
+    let second = long_tokens(&context, PROMPTS[1]);
+    assert_ne!(first, second);
+    assert!(
+        first.len() + second.len() > CONTEXT_TOKEN_LIMIT,
+        "the two sequences must not fit in the unified KV cache together"
+    );
+
+    // The first sequence occupies more than half of the unified cache.
+    let first_last_index = first.len() - 1;
+    context
+        .logits(&first, first_last_index, LlamaSequence::Evaluation)
+        .unwrap();
+
+    // The second prefill has no KV slot left, so the context evicts both sequences and retries cold.
+    let second_last_index = second.len() - 1;
+    let evicted = context
+        .logits(&second, second_last_index, LlamaSequence::InputPrediction)
+        .unwrap();
+    let mut reference = fixed_context();
+    let expected = reference
+        .logits(&second, second_last_index, LlamaSequence::InputPrediction)
+        .unwrap();
+    assert_token_predictions(
+        "cold retry after unified KV eviction",
+        &evicted,
+        &expected,
+        vocabulary_size,
+    );
+
+    // Both evicted sequences were forgotten, so a fresh prompt decodes from a clean cache.
+    let tokens = context.tokenize(PROMPTS[2], true).unwrap();
+    let recovered = context
+        .logits(&tokens, 0, LlamaSequence::Evaluation)
+        .unwrap();
+    let mut fresh = fixed_context();
+    let expected = fresh.logits(&tokens, 0, LlamaSequence::Evaluation).unwrap();
+    assert_token_predictions(
+        "fresh decode after unified KV eviction",
+        &recovered,
+        &expected,
+        vocabulary_size,
+    );
 }
 
 #[test]

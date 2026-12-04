@@ -208,6 +208,10 @@ fn inference_error(error: LlamaError) -> ZenzInferenceError {
             tokens,
             capacity: beankey_llama::CONTEXT_TOKEN_LIMIT,
         },
+        LlamaError::CapacityExhausted => ZenzInferenceError::ContextCapacity {
+            tokens: beankey_llama::CONTEXT_TOKEN_LIMIT,
+            capacity: beankey_llama::CONTEXT_TOKEN_LIMIT,
+        },
         error => ZenzInferenceError::Message(error.to_string()),
     }
 }

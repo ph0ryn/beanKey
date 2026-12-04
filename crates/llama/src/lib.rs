@@ -1,9 +1,10 @@
 use std::error::Error;
-use std::ffi::{CString, c_char, c_int};
+use std::ffi::{CString, c_char, c_int, c_void};
 use std::fmt;
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Once};
 
 use llama_cpp_sys_2 as sys;
 
@@ -47,6 +48,9 @@ pub enum LlamaError {
         start_index: usize,
         token_count: usize,
     },
+    InvalidToken(i32),
+    CapacityExhausted,
+    Aborted,
     Tokenization,
     TokenPiece(c_int),
     Decode(c_int),
@@ -70,6 +74,16 @@ impl fmt::Display for LlamaError {
                 formatter,
                 "logits start index {start_index} is outside {token_count} input tokens"
             ),
+            Self::InvalidToken(token) => {
+                write!(formatter, "token {token} is outside the model vocabulary")
+            }
+            Self::CapacityExhausted => {
+                write!(
+                    formatter,
+                    "llama.cpp could not find a KV slot for the batch"
+                )
+            }
+            Self::Aborted => write!(formatter, "llama.cpp decode was aborted"),
             Self::Tokenization => write!(formatter, "llama.cpp tokenization failed"),
             Self::TokenPiece(token) => write!(formatter, "could not decode token {token}"),
             Self::Decode(code) => write!(formatter, "llama.cpp decode failed with code {code}"),
@@ -79,14 +93,52 @@ impl fmt::Display for LlamaError {
 
 impl Error for LlamaError {}
 
+/// Cooperative cancellation handle for an inference context.
+///
+/// Clones share the same flag, so another thread can request cancellation while
+/// the owning context is busy decoding.
+#[derive(Clone, Debug)]
+pub struct CancellationFlag(Arc<AtomicBool>);
+
+impl CancellationFlag {
+    fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    fn data(&self) -> *mut c_void {
+        self.0.as_ptr().cast()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    pub fn reset(&self) {
+        self.0.store(false, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// llama.cpp abort callback: it must never panic or unwind across the FFI boundary.
+unsafe extern "C" fn abort_callback(data: *mut c_void) -> bool {
+    // SAFETY: llama.cpp passes back the context-owned flag pointer that was configured with the
+    // callback; the flag outlives the context. A null pointer is treated as "do not abort".
+    unsafe { !data.is_null() && (*data.cast::<AtomicBool>()).load(Ordering::Acquire) }
+}
+
 pub struct LlamaContext {
-    // Fields are dropped in declaration order: batch, context, then its model.
+    // Fields are dropped in declaration order: batch, context, model, then the cancellation flag.
+    // The flag must outlive `context` because llama.cpp keeps its pointer until `llama_free`.
     batch: Batch,
     context: Context,
     _model: Model,
     vocabulary: NonNull<sys::llama_vocab>,
     vocabulary_size: usize,
     sequence_tokens: [Vec<i32>; 2],
+    cancellation: CancellationFlag,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -164,6 +216,8 @@ impl LlamaContext {
             std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
         )
         .min(c_int::MAX as usize) as c_int;
+        // The flag is created before the context so its pointer is valid for `llama_free`.
+        let cancellation = CancellationFlag::new();
         // SAFETY: The default parameters are valid for this exact bundled llama.cpp revision.
         let mut context_params = unsafe { sys::llama_context_default_params() };
         context_params.n_ctx = CONTEXT_TOKEN_LIMIT as u32;
@@ -175,6 +229,10 @@ impl LlamaContext {
         context_params.n_threads = threads;
         context_params.n_threads_batch = threads;
         context_params.no_perf = true;
+        // CPU backends invoke the callback between compute calls; Metal only observes the flag in
+        // the inter-call checks inside `logits`.
+        context_params.abort_callback = Some(abort_callback);
+        context_params.abort_callback_data = cancellation.data();
         // SAFETY: The model remains owned until after the context is freed.
         let context = Context(
             NonNull::new(unsafe { sys::llama_init_from_model(model.0.as_ptr(), context_params) })
@@ -185,6 +243,17 @@ impl LlamaContext {
         // SAFETY: The batch owns token/position/logit buffers for the fixed context limit, with one
         // sequence ID per token. It is freed exactly once by Batch::drop.
         let batch = Batch(unsafe { sys::llama_batch_init(CONTEXT_TOKEN_LIMIT as c_int, 0, 1) });
+        if batch.0.token.is_null()
+            || batch.0.pos.is_null()
+            || batch.0.n_seq_id.is_null()
+            || batch.0.seq_id.is_null()
+            || batch.0.logits.is_null()
+        {
+            // Dropping `batch` frees whichever buffers did get allocated.
+            return Err(LlamaError::Load(
+                "llama.cpp could not allocate the decode batch".into(),
+            ));
+        }
         Ok(Self {
             batch,
             context,
@@ -192,7 +261,13 @@ impl LlamaContext {
             vocabulary,
             vocabulary_size,
             sequence_tokens: std::array::from_fn(|_| Vec::new()),
+            cancellation,
         })
+    }
+
+    /// Returns a shareable handle for cooperatively cancelling in-flight decoding.
+    pub fn cancellation_flag(&self) -> CancellationFlag {
+        self.cancellation.clone()
     }
 
     pub fn vocabulary_size(&self) -> usize {
@@ -311,6 +386,14 @@ impl LlamaContext {
                 token_count: tokens.len(),
             });
         }
+        // Reject out-of-vocabulary tokens before any KV mutation or native decode.
+        if let Some(token) = tokens
+            .iter()
+            .copied()
+            .find(|token| *token < 0 || (*token as usize) >= self.vocabulary_size)
+        {
+            return Err(LlamaError::InvalidToken(token));
+        }
         let row_count = tokens.len() - start_index;
         let logits_count = row_count
             .checked_mul(self.vocabulary_size)
@@ -318,14 +401,17 @@ impl LlamaContext {
         let mut logits = vec![0.0; logits_count];
         let plan = self.sequence_plan(tokens, start_index, sequence);
         let sequence_id = sequence.index() as i32;
-        let cached_prefix_count = plan.cached_prefix_count as i32;
         // SAFETY: This live decoder context owns its KV memory.
         let memory = NonNull::new(unsafe { sys::llama_get_memory(self.context.0.as_ptr()) })
             .ok_or(LlamaError::Decode(-1))?;
         // SAFETY: The context uniquely owns its memory and batch. Token positions and batch indices
         // are bounded by CONTEXT_TOKEN_LIMIT; each allocated batch row holds one sequence ID. The
         // destination logit slice has exactly the requested rows times the validated vocabulary size.
-        let result = unsafe {
+        unsafe {
+            if self.cancellation.is_cancelled() {
+                self.remove_sequence(memory, sequence.index());
+                return Err(LlamaError::Aborted);
+            }
             if plan.source_sequence_id >= 0 {
                 sys::llama_memory_seq_rm(memory.as_ptr(), sequence_id, 0, -1);
                 sys::llama_memory_seq_cp(
@@ -333,52 +419,129 @@ impl LlamaContext {
                     plan.source_sequence_id,
                     sequence_id,
                     0,
-                    cached_prefix_count,
+                    plan.cached_prefix_count as i32,
                 );
             }
-            if !sys::llama_memory_seq_rm(memory.as_ptr(), sequence_id, cached_prefix_count, -1) {
-                -1
-            } else {
-                let batch = &mut self.batch.0;
-                batch.n_tokens = 0;
-                for (index, token) in tokens.iter().enumerate().skip(plan.cached_prefix_count) {
-                    let batch_index = batch.n_tokens as usize;
-                    *batch.token.add(batch_index) = *token;
-                    *batch.pos.add(batch_index) = index as i32;
-                    *batch.n_seq_id.add(batch_index) = 1;
-                    **batch.seq_id.add(batch_index) = sequence_id;
-                    *batch.logits.add(batch_index) = i8::from(index >= start_index);
-                    batch.n_tokens += 1;
+            if !sys::llama_memory_seq_rm(
+                memory.as_ptr(),
+                sequence_id,
+                plan.cached_prefix_count as i32,
+                -1,
+            ) {
+                // The context could not trim the target sequence, so neither cached prefix can be
+                // trusted. Discard both sequences instead of decoding onto stale positions.
+                self.clear_sequences(memory);
+                return Err(LlamaError::Decode(-1));
+            }
+            if self.cancellation.is_cancelled() {
+                self.remove_sequence(memory, sequence.index());
+                return Err(LlamaError::Aborted);
+            }
+            self.fill_batch(tokens, start_index, sequence_id, plan.cached_prefix_count);
+            let mut decode_result = sys::llama_decode(self.context.0.as_ptr(), self.batch.0);
+            if decode_result == 1 {
+                // Unified KV memory is shared by both sequences, so a full cache can reject a batch
+                // that would fit on its own. Drop both sequences and retry once from token zero.
+                self.clear_sequences(memory);
+                self.fill_batch(tokens, start_index, sequence_id, 0);
+                if self.cancellation.is_cancelled() {
+                    self.remove_sequence(memory, sequence.index());
+                    return Err(LlamaError::Aborted);
                 }
-                let decode_result = sys::llama_decode(self.context.0.as_ptr(), *batch);
-                if decode_result != 0 {
-                    decode_result
-                } else {
-                    let model_logits = sys::llama_get_logits(self.context.0.as_ptr());
-                    if model_logits.is_null() {
-                        -2
-                    } else {
-                        // llama_get_logits stores every requested output row contiguously.
-                        std::ptr::copy_nonoverlapping(
-                            model_logits,
-                            logits.as_mut_ptr(),
-                            logits.len(),
-                        );
-                        0
-                    }
+                decode_result = sys::llama_decode(self.context.0.as_ptr(), self.batch.0);
+            }
+            if decode_result == 2 || self.cancellation.is_cancelled() {
+                // Metal cannot stop mid-decode, so the inter-call flag check turns a completed decode
+                // into a cancellation; only the target sequence is discarded.
+                self.remove_sequence(memory, sequence.index());
+                return Err(LlamaError::Aborted);
+            }
+            match decode_result {
+                0 => {}
+                1 => {
+                    // Even a cold prefill of at most CONTEXT_TOKEN_LIMIT tokens did not fit, so the
+                    // context cannot make progress; leave it without the target sequence.
+                    self.remove_sequence(memory, sequence.index());
+                    return Err(LlamaError::CapacityExhausted);
+                }
+                code if code < 0 => {
+                    // Processed ubatches of a fatal decode remain in memory and cannot be attributed
+                    // to one sequence, so discard both sequences to avoid leaking partial state.
+                    self.clear_sequences(memory);
+                    return Err(LlamaError::Decode(code));
+                }
+                code => {
+                    // llama_decode only returns 0, 1, 2 or a negative code; never treat another
+                    // positive code as a successful decode with usable logits.
+                    self.remove_sequence(memory, sequence.index());
+                    return Err(LlamaError::Decode(code));
                 }
             }
-        };
-        if result != 0 {
-            // SAFETY: Whole-sequence removal always succeeds, including after a partially decoded
-            // batch. The other sequence and its shared prefix remain owned by the context.
-            unsafe { sys::llama_memory_seq_rm(memory.as_ptr(), sequence_id, 0, -1) };
-            self.sequence_tokens[sequence.index()].clear();
-            return Err(LlamaError::Decode(result));
+            let model_logits = sys::llama_get_logits(self.context.0.as_ptr());
+            if model_logits.is_null() {
+                self.remove_sequence(memory, sequence.index());
+                return Err(LlamaError::Decode(-1));
+            }
+            // llama_get_logits stores every requested output row contiguously, including rows from
+            // multiple ubatches; `_ith` would synchronize and copy row by row instead.
+            std::ptr::copy_nonoverlapping(model_logits, logits.as_mut_ptr(), logits.len());
         }
         self.sequence_tokens[sequence.index()].clear();
         self.sequence_tokens[sequence.index()].extend_from_slice(tokens);
         Ok(logits)
+    }
+
+    /// # Safety
+    ///
+    /// `memory` must belong to the live context and the batch buffers must hold `tokens.len()` rows.
+    unsafe fn fill_batch(
+        &mut self,
+        tokens: &[i32],
+        start_index: usize,
+        sequence_id: i32,
+        cached_prefix_count: usize,
+    ) {
+        let batch = &mut self.batch.0;
+        batch.n_tokens = 0;
+        for (index, token) in tokens.iter().enumerate().skip(cached_prefix_count) {
+            let batch_index = batch.n_tokens as usize;
+            // SAFETY: The batch was allocated for CONTEXT_TOKEN_LIMIT tokens, one sequence ID per
+            // token, and this loop never adds more rows than `tokens.len()`.
+            unsafe {
+                *batch.token.add(batch_index) = *token;
+                *batch.pos.add(batch_index) = index as i32;
+                *batch.n_seq_id.add(batch_index) = 1;
+                **batch.seq_id.add(batch_index) = sequence_id;
+                *batch.logits.add(batch_index) = i8::from(index >= start_index);
+            }
+            batch.n_tokens += 1;
+        }
+    }
+
+    /// Removes one sequence from the KV memory and forgets its cached tokens.
+    ///
+    /// # Safety
+    ///
+    /// `memory` must belong to the live context.
+    unsafe fn remove_sequence(
+        &mut self,
+        memory: NonNull<sys::llama_memory_i>,
+        sequence_index: usize,
+    ) {
+        // SAFETY: Removing a whole sequence never fails and the sequence belongs to this context.
+        unsafe { sys::llama_memory_seq_rm(memory.as_ptr(), sequence_index as i32, 0, -1) };
+        self.sequence_tokens[sequence_index].clear();
+    }
+
+    /// # Safety
+    ///
+    /// `memory` must belong to the live context.
+    unsafe fn clear_sequences(&mut self, memory: NonNull<sys::llama_memory_i>) {
+        // SAFETY: The caller guarantees that `memory` belongs to this live context.
+        unsafe {
+            self.remove_sequence(memory, 0);
+            self.remove_sequence(memory, 1);
+        }
     }
 
     fn sequence_plan(

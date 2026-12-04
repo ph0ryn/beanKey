@@ -74,6 +74,17 @@ static NSEvent *key(unsigned short code, NSString *text,
                          isARepeat:NO
                            keyCode:code];
 }
+static NSEvent *rightMouseDownEvent() {
+  return [NSEvent mouseEventWithType:NSEventTypeRightMouseDown
+                            location:NSZeroPoint
+                       modifierFlags:0
+                           timestamp:0
+                        windowNumber:0
+                             context:nil
+                         eventNumber:0
+                          clickCount:1
+                            pressure:1.0];
+}
 static NSArray<NSEvent *> *optionEvents() {
   return @[
     key(kVK_ANSI_A, @"å", NSEventModifierFlagOption, @"a"),
@@ -906,7 +917,7 @@ static void candidateTypoWindowTest() {
     require([primary.stringValue isEqualToString:@"候補0"] &&
                 [annotation.stringValue isEqualToString:@"訂正0"],
             "typo rows show converted text as primary and reading as annotation");
-    require([row menuForEvent:NSZeroPoint] == nil,
+    require([row menuForEvent:rightMouseDownEvent()] == nil,
             "typo rows must not offer candidate actions");
     auto shifted = typoState(count, count - 1);
     [panel showState:shifted client:client];
@@ -930,7 +941,7 @@ static void candidateTypoWindowTest() {
   require([panel candidateForDigit:0] == 42,
           "normal response replaces the typo rows and window origin");
   NSButton *normalRow = (NSButton *)panel.contentView.subviews.firstObject;
-  NSMenu *normalMenu = [normalRow menuForEvent:NSZeroPoint];
+  NSMenu *normalMenu = [normalRow menuForEvent:rightMouseDownEvent()];
   require(normalMenu != nil && normalMenu.numberOfItems == 2,
           "regular candidates offer forget and typo-correction actions");
   [panel reset];

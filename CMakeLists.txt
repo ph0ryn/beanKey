@@ -105,14 +105,20 @@ else()
   set(frontend_targets fcitx5-beankey)
 endif()
 
+# The local self-contained install tree is only needed by local builds and the
+# Rust tests. Keep it out of the default build so packaging flows (Nix installs
+# either frontend directly) do not copy the runtime a second time.
 set(package "${CMAKE_CURRENT_BINARY_DIR}/package")
-add_custom_target(beankey-package ALL
+add_custom_target(beankey-package
   COMMAND "${CMAKE_COMMAND}" -E rm -rf "${package}"
   COMMAND "${CMAKE_COMMAND}" --install "${CMAKE_CURRENT_BINARY_DIR}" --prefix "${package}"
   DEPENDS beankey-daemon ${frontend_targets}
   USES_TERMINAL VERBATIM)
 
 if(BUILD_TESTING)
+  add_test(NAME beankey-test-package
+    COMMAND "${CMAKE_COMMAND}" --build "${CMAKE_CURRENT_BINARY_DIR}" --target beankey-package)
+  set_tests_properties(beankey-test-package PROPERTIES FIXTURES_SETUP beankey-package)
   set(test_runtime "${package}")
   if(APPLE)
     set(test_runtime "${package}/${bundle_path}/Contents/Resources/beankey")
@@ -125,5 +131,6 @@ if(BUILD_TESTING)
       "${CARGO_EXECUTABLE}" test --locked --workspace --all-targets
       --target-dir "${BEANKEY_CARGO_TARGET_DIR}" ${cargo_flags})
   set_tests_properties(beankey-rust PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    FIXTURES_REQUIRED beankey-package)
 endif()

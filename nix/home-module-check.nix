@@ -121,6 +121,8 @@ pkgs.runCommand "beankey-home-module"
     with open(sys.argv[2], "rb") as source:
         assert tomllib.load(source) == {}
     PY
+    ${packages.daemon}/bin/beankey-daemon --check-config ${configFile}
+    ${packages.daemon}/bin/beankey-daemon --check-config ${configFileFor defaults.config}
     ${pkgs.lib.optionalString isLinux ''
       grep -Fx 'Theme=beanKey' ${config.xdg.configFile.fcitx5.source}/conf/classicui.conf
     ''}

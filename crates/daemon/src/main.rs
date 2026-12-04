@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use beankey_daemon::{DaemonConfig, DaemonServer, Engine, ServerError};
 
@@ -12,7 +12,18 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let arguments = parse_arguments(std::env::args_os().skip(1))?;
+    match parse_arguments(std::env::args_os().skip(1))? {
+        Invocation::CheckConfig(path) => check_config(&path),
+        Invocation::Serve(arguments) => serve(arguments),
+    }
+}
+
+fn check_config(path: &Path) -> Result<(), Box<dyn Error>> {
+    DaemonConfig::load(path)?;
+    Ok(())
+}
+
+fn serve(arguments: DaemonArguments) -> Result<(), Box<dyn Error>> {
     let config = DaemonConfig::load(arguments.config_path)?;
     let reservation = match DaemonServer::reserve(arguments.runtime_root, "beankey/daemon.sock") {
         Ok(reservation) => reservation,
@@ -36,45 +47,64 @@ struct DaemonArguments {
     learning_directory: PathBuf,
 }
 
-const USAGE: &str =
-    "usage: beankey-daemon --config PATH --runtime-root PATH --learning-directory PATH";
-
-fn parse_arguments(
-    arguments: impl IntoIterator<Item = OsString>,
-) -> Result<DaemonArguments, String> {
-    let mut arguments = arguments.into_iter();
-    let config_path = required_argument(&mut arguments, "--config")?;
-    let runtime_root = required_absolute_directory(&mut arguments, "--runtime-root")?;
-    let learning_directory = required_absolute_directory(&mut arguments, "--learning-directory")?;
-    if arguments.next().is_some() {
-        return Err(format!("unexpected daemon arguments; {USAGE}"));
-    }
-    Ok(DaemonArguments {
-        config_path: config_path.into(),
-        runtime_root,
-        learning_directory,
-    })
+#[derive(Debug, Eq, PartialEq)]
+enum Invocation {
+    CheckConfig(PathBuf),
+    Serve(DaemonArguments),
 }
 
-fn required_argument(
-    arguments: &mut impl Iterator<Item = OsString>,
-    expected_flag: &str,
-) -> Result<OsString, String> {
+const USAGE: &str = "usage: beankey-daemon --config PATH --runtime-root PATH --learning-directory PATH\n       beankey-daemon --check-config PATH";
+
+fn parse_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation, String> {
+    let mut arguments = arguments.into_iter();
     match arguments.next() {
-        Some(flag) if flag == expected_flag => {}
-        _ => return Err(USAGE.to_owned()),
+        Some(flag) if flag == "--check-config" => {
+            let config_path = required_value(&mut arguments, "--check-config requires a path")?;
+            if arguments.next().is_some() {
+                return Err(format!("unexpected daemon arguments; {USAGE}"));
+            }
+            Ok(Invocation::CheckConfig(config_path.into()))
+        }
+        Some(flag) if flag == "--config" => {
+            let config_path = required_value(&mut arguments, "--config requires a path")?;
+            let runtime_root = required_absolute_directory(&mut arguments, "--runtime-root")?;
+            let learning_directory =
+                required_absolute_directory(&mut arguments, "--learning-directory")?;
+            if arguments.next().is_some() {
+                return Err(format!("unexpected daemon arguments; {USAGE}"));
+            }
+            Ok(Invocation::Serve(DaemonArguments {
+                config_path: config_path.into(),
+                runtime_root,
+                learning_directory,
+            }))
+        }
+        _ => Err(USAGE.to_owned()),
     }
+}
+
+fn required_value(
+    arguments: &mut impl Iterator<Item = OsString>,
+    error: &str,
+) -> Result<OsString, String> {
     arguments
         .next()
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| format!("{expected_flag} requires a path"))
+        .ok_or_else(|| error.to_owned())
 }
 
 fn required_absolute_directory(
     arguments: &mut impl Iterator<Item = OsString>,
     flag: &str,
 ) -> Result<PathBuf, String> {
-    let path = PathBuf::from(required_argument(arguments, flag)?);
+    match arguments.next() {
+        Some(value) if value == flag => {}
+        _ => return Err(USAGE.to_owned()),
+    }
+    let path = PathBuf::from(required_value(
+        arguments,
+        &format!("{flag} requires a path"),
+    )?);
     if path.is_absolute() {
         Ok(path)
     } else {
@@ -84,24 +114,29 @@ fn required_absolute_directory(
 
 #[cfg(test)]
 mod tests {
-    use super::parse_arguments;
+    use super::{DaemonArguments, Invocation, check_config, parse_arguments};
     use std::ffi::OsString;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    fn serve_arguments(input: &[&str]) -> DaemonArguments {
+        match parse_arguments(input.iter().map(OsString::from)).unwrap() {
+            Invocation::Serve(arguments) => arguments,
+            Invocation::CheckConfig(path) => {
+                panic!("expected daemon arguments, got --check-config {path:?}")
+            }
+        }
+    }
 
     #[test]
     fn parses_explicit_runtime_and_learning_paths() {
-        let arguments = parse_arguments(
-            [
-                "--config",
-                "/configuration/config.toml",
-                "--runtime-root",
-                "/runtime",
-                "--learning-directory",
-                "/Users/test/Library/Application Support/beanKey/learning",
-            ]
-            .map(OsString::from),
-        )
-        .unwrap();
+        let arguments = serve_arguments(&[
+            "--config",
+            "/configuration/config.toml",
+            "--runtime-root",
+            "/runtime",
+            "--learning-directory",
+            "/Users/test/Library/Application Support/beanKey/learning",
+        ]);
 
         assert_eq!(
             arguments.config_path,
@@ -111,6 +146,15 @@ mod tests {
         assert_eq!(
             arguments.learning_directory,
             Path::new("/Users/test/Library/Application Support/beanKey/learning")
+        );
+    }
+
+    #[test]
+    fn parses_config_check_invocation() {
+        assert_eq!(
+            parse_arguments(["--check-config", "/configuration/config.toml"].map(OsString::from))
+                .unwrap(),
+            Invocation::CheckConfig(PathBuf::from("/configuration/config.toml"))
         );
     }
 
@@ -146,5 +190,25 @@ mod tests {
             )
             .is_err()
         );
+        assert!(parse_arguments([OsString::from("--check-config")]).is_err());
+        assert!(parse_arguments(["--check-config", ""].map(OsString::from)).is_err());
+        assert!(
+            parse_arguments(
+                ["--check-config", "/configuration/config.toml", "unexpected"].map(OsString::from)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn config_check_accepts_valid_and_rejects_invalid_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let valid = directory.path().join("valid.toml");
+        std::fs::write(&valid, "[conversion]\ntype_backslash = true\n").unwrap();
+        assert!(check_config(&valid).is_ok());
+
+        let invalid = directory.path().join("invalid.toml");
+        std::fs::write(&invalid, "[conversion]\ntype_backslash = \"yes\"\n").unwrap();
+        assert!(check_config(&invalid).is_err());
     }
 }

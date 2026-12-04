@@ -1,23 +1,12 @@
 syntax = "proto3";
 
-package beankey.v1;
-
-enum InputStyle {
-  INPUT_STYLE_UNSPECIFIED = 0;
-  INPUT_STYLE_DIRECT = 1;
-  INPUT_STYLE_ROMAN_TO_KANA = 2;
-  INPUT_STYLE_AZIK = 3;
-  INPUT_STYLE_KANA_JIS = 4;
-  INPUT_STYLE_KANA_US = 5;
-  INPUT_STYLE_CUSTOM = 6;
-}
-
-enum KeyboardLanguage {
-  KEYBOARD_LANGUAGE_UNSPECIFIED = 0;
-  KEYBOARD_LANGUAGE_JAPANESE = 1;
-  KEYBOARD_LANGUAGE_ENGLISH_US = 2;
-  KEYBOARD_LANGUAGE_GREEK = 3;
-}
+// beanKey IPC protocol.
+//
+// Requests and responses travel in separate directions so that the daemon can
+// reject a response payload sent as a request (and vice versa) from the wire
+// shape alone. The daemon owns every input-state transition, including the
+// typo-correction mode that both frontends present.
+package beankey.v2;
 
 message SurroundingText {
   bool available = 1;
@@ -28,68 +17,54 @@ message SurroundingText {
 }
 
 message StartSession {
-  InputStyle input_style = 1;
-  SurroundingText surrounding_text = 2;
-  KeyboardLanguage keyboard_language = 3;
-  string custom_input_table = 4;
+  SurroundingText surrounding_text = 1;
 }
 
 message ResetSession {}
 
-message EndSession {}
+message EndSession {
+  // Commits the current marked text before ending the session.
+  bool commit_composition = 1;
+}
 
 enum UserAction {
   USER_ACTION_UNSPECIFIED = 0;
   USER_ACTION_INPUT = 1;
   USER_ACTION_BACKSPACE = 2;
-  USER_ACTION_DELETE_FORWARD = 3;
-  USER_ACTION_ENTER = 4;
-  USER_ACTION_ESCAPE = 5;
-  USER_ACTION_SPACE = 6;
-  USER_ACTION_TAB = 7;
-  USER_ACTION_LEFT = 8;
-  USER_ACTION_RIGHT = 9;
-  USER_ACTION_UP = 10;
-  USER_ACTION_DOWN = 11;
-  USER_ACTION_PAGE_UP = 12;
-  USER_ACTION_PAGE_DOWN = 13;
-  USER_ACTION_FORGET = 14;
-  USER_ACTION_HIRAGANA = 15;
-  USER_ACTION_KATAKANA = 16;
-  USER_ACTION_HALF_WIDTH_KATAKANA = 17;
-  USER_ACTION_FULL_WIDTH_ROMAN = 18;
-  USER_ACTION_HALF_WIDTH_ROMAN = 19;
-  USER_ACTION_CONSUME = 20;
-  USER_ACTION_START_UNICODE_INPUT = 21;
-  USER_ACTION_EISU = 22;
-  USER_ACTION_KANA = 23;
+  USER_ACTION_ENTER = 3;
+  USER_ACTION_ESCAPE = 4;
+  USER_ACTION_SPACE = 5;
+  USER_ACTION_TAB = 6;
+  USER_ACTION_LEFT = 7;
+  USER_ACTION_RIGHT = 8;
+  USER_ACTION_UP = 9;
+  USER_ACTION_DOWN = 10;
+  USER_ACTION_FORGET = 11;
+  USER_ACTION_HIRAGANA = 12;
+  USER_ACTION_KATAKANA = 13;
+  USER_ACTION_HALF_WIDTH_KATAKANA = 14;
+  USER_ACTION_FULL_WIDTH_ROMAN = 15;
+  USER_ACTION_HALF_WIDTH_ROMAN = 16;
+  USER_ACTION_CONSUME = 17;
+  USER_ACTION_START_UNICODE_INPUT = 18;
+  USER_ACTION_EISU = 19;
+  USER_ACTION_KANA = 20;
 }
 
 message KeyEvent {
   UserAction action = 1;
   bool shift = 2;
-  string text = 3;
-  SurroundingText surrounding_text = 4;
   // Native generated characters, including Option/Alt effects.
-  string input = 5;
-  // Logical key text without Option/Alt, retaining Shift where exposed by the OS.
-  string intention = 6;
-  bool option = 7;
+  string input = 3;
+  // Logical key text without Option/Alt, retaining Shift where the OS exposes
+  // it. The daemon derives the text it inserts from both fields.
+  string logical_text = 4;
+  SurroundingText surrounding_text = 5;
+  bool option = 6;
 }
 
 message SelectCandidate {
   uint32 index = 1;
-}
-
-message PageCandidates {
-  enum Direction {
-    DIRECTION_UNSPECIFIED = 0;
-    DIRECTION_PREVIOUS = 1;
-    DIRECTION_NEXT = 2;
-  }
-
-  Direction direction = 1;
-  uint32 page_size = 2;
 }
 
 message CommitComposition {}
@@ -102,32 +77,13 @@ message ResetLearning {}
 
 message RequestTypoCorrections {}
 
-message SelectTypoCorrection {
-  uint32 index = 1;
-}
-
-message ComposingCount {
-  oneof count {
-    uint32 input = 1;
-    uint32 surface = 2;
-    CompositeComposingCount composite = 3;
-  }
-}
-
-message CompositeComposingCount {
-  ComposingCount left = 1;
-  ComposingCount right = 2;
-}
-
 message Candidate {
-  reserved 4;
-  reserved "actions";
-
+  // Candidate text to display.
   string text = 1;
-  float value = 2;
-  ComposingCount composing_count = 3;
-  string annotation = 5;
-  uint32 index = 6;
+  string annotation = 2;
+  uint32 index = 3;
+  // True when forget/typo-correction actions are allowed on this candidate.
+  bool is_regular = 4;
 }
 
 enum InputState {
@@ -137,6 +93,7 @@ enum InputState {
   INPUT_STATE_PREVIEWING = 3;
   INPUT_STATE_SELECTING = 4;
   INPUT_STATE_UNICODE = 5;
+  INPUT_STATE_TYPO_CORRECTION = 6;
 }
 
 enum InputLanguage {
@@ -150,12 +107,11 @@ enum CandidateWindow {
   CANDIDATE_WINDOW_HIDDEN = 1;
   CANDIDATE_WINDOW_PREVIEW = 2;
   CANDIDATE_WINDOW_SELECTING = 3;
+  CANDIDATE_WINDOW_TYPO_CORRECTION = 4;
 }
 
 message Prediction {
   string display_text = 1;
-  string append_text = 2;
-  uint32 delete_count = 3;
 }
 
 message StateResponse {
@@ -178,19 +134,6 @@ message StateResponse {
   InputLanguage input_language = 15;
 }
 
-message TypoCorrectionCandidate {
-  string corrected_input = 1;
-  string converted_text = 2;
-  float score = 3;
-  float language_model_score = 4;
-  float channel_cost = 5;
-  float prominence = 6;
-}
-
-message TypoCorrectionResponse {
-  repeated TypoCorrectionCandidate candidates = 1;
-}
-
 message ProtocolError {
   enum Code {
     CODE_UNSPECIFIED = 0;
@@ -206,10 +149,25 @@ message ProtocolError {
   string message = 2;
 }
 
-message TraceEvent {
-  string component = 1;
-  string operation = 2;
-  string detail = 3;
+message Request {
+  oneof payload {
+    StartSession start_session = 10;
+    ResetSession reset_session = 11;
+    EndSession end_session = 12;
+    KeyEvent key_event = 13;
+    SelectCandidate select_candidate = 14;
+    CommitComposition commit_composition = 15;
+    ForgetCandidate forget_candidate = 16;
+    ResetLearning reset_learning = 17;
+    RequestTypoCorrections request_typo_corrections = 18;
+  }
+}
+
+message Response {
+  oneof payload {
+    StateResponse state_response = 20;
+    ProtocolError protocol_error = 21;
+  }
 }
 
 message Envelope {
@@ -217,22 +175,8 @@ message Envelope {
   uint64 request_id = 2;
   string session_id = 3;
 
-  oneof payload {
-    StartSession start_session = 10;
-    ResetSession reset_session = 11;
-    EndSession end_session = 12;
-    KeyEvent key_event = 13;
-    SelectCandidate select_candidate = 14;
-    PageCandidates page_candidates = 15;
-    CommitComposition commit_composition = 16;
-    ForgetCandidate forget_candidate = 17;
-    ResetLearning reset_learning = 18;
-    RequestTypoCorrections request_typo_corrections = 19;
-    StateResponse state_response = 20;
-    ProtocolError protocol_error = 21;
-    TypoCorrectionResponse typo_correction_response = 22;
-    SelectTypoCorrection select_typo_correction = 23;
+  oneof body {
+    Request request = 10;
+    Response response = 11;
   }
-
-  repeated TraceEvent trace = 30;
 }

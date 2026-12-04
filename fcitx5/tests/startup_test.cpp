@@ -80,27 +80,33 @@ bool serveKeys(int connection) {
   }
   std::string session;
   for (std::uint64_t id = 1; id <= 3; ++id) {
-    beankey::v1::Envelope request;
+    beankey::v2::Envelope request;
     if (!request.ParseFromString(beankey::test::readFrame(connection)) ||
-        request.protocol_version() != 1 || request.request_id() != id) {
+        request.protocol_version() != beankey::Client::kProtocolVersion ||
+        request.body_case() != beankey::v2::Envelope::kRequest ||
+        request.request_id() != id) {
       return false;
     }
+    const auto &body = request.request();
     if (id == 1) {
-      if (!request.has_start_session() || request.session_id().empty()) {
+      if (body.payload_case() != beankey::v2::Request::kStartSession ||
+          request.session_id().empty()) {
         return false;
       }
       session = request.session_id();
     } else if (request.session_id() != session ||
-               (id == 2 && (!request.has_key_event() ||
-                            request.key_event().input() != "a")) ||
-               (id == 3 && !request.has_end_session())) {
+               (id == 2 &&
+                (body.payload_case() != beankey::v2::Request::kKeyEvent ||
+                 body.key_event().input() != "a")) ||
+               (id == 3 &&
+                body.payload_case() != beankey::v2::Request::kEndSession)) {
       return false;
     }
-    beankey::v1::Envelope response;
-    response.set_protocol_version(1);
+    beankey::v2::Envelope response;
+    response.set_protocol_version(beankey::Client::kProtocolVersion);
     response.set_request_id(id);
     response.set_session_id(session);
-    auto *state = response.mutable_state_response();
+    auto *state = response.mutable_response()->mutable_state_response();
     state->set_learning_available(true);
     state->set_learning_writable(true);
     state->set_consumed(id == 2);

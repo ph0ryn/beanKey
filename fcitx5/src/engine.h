@@ -41,7 +41,6 @@ public:
   void focusOut(bool commitComposition = false);
   bool processKey(KeyEvent &event);
   bool selectCandidate(std::uint32_t index);
-  bool selectTypoCorrection(std::uint32_t index);
   bool forgetCandidate(std::uint32_t index);
   bool resetLearning();
   bool requestTypoCorrections();
@@ -51,16 +50,17 @@ public:
 
 private:
   bool start();
-  bool commitComposition();
-  bool send(beankey::v1::Envelope request);
-  bool apply(const beankey::v1::StateResponse &state);
-  void showTypoCorrections(const beankey::v1::TypoCorrectionResponse &response);
-  void displayTypoCorrections();
-  void fillSurroundingText(beankey::v1::SurroundingText *surrounding) const;
+  bool send(beankey::v2::Envelope request);
+  bool apply(const beankey::v2::StateResponse &state);
+  bool handleFailure(const beankey::ClientResponse &response);
+  const beankey::v2::StateResponse *
+  stateOf(const beankey::ClientResponse &response) const;
+  void fillSurroundingText(beankey::v2::SurroundingText *surrounding) const;
   void clearUi();
   void invalidateStaleSession();
-  void failSession();
-  beankey::v1::Envelope envelope();
+  void discardSession();
+  void failConnection();
+  beankey::v2::Envelope envelope();
 
   InputContext *inputContext_;
   BeanKeyEngine *engine_;
@@ -70,10 +70,6 @@ private:
   bool started_ = false;
   std::int32_t selectedCandidate_ = -1;
   std::int32_t candidateWindowStart_ = 0;
-  beankey::v1::StateResponse normalState_;
-  beankey::v1::TypoCorrectionResponse typoCandidates_;
-  int typoSelection_ = 0;
-  int typoWindowStart_ = 0;
   bool lmTypoAvailable_ = false;
   bool learningAvailable_ = false;
   bool learningWritable_ = false;
@@ -100,6 +96,7 @@ public:
 private:
   friend class BeanKeyState;
   void syncLearningAction(InputContext *inputContext);
+  void invalidateConnection();
 
   Instance *instance_;
   BeanKeyEngineOptions options_;

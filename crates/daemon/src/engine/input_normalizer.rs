@@ -5,23 +5,28 @@ use super::session::SurroundingContext;
 use crate::config::PunctuationStyleConfig;
 use crate::protocol;
 
-pub(super) fn valid_event_text(event: &protocol::KeyEvent) -> bool {
-    !event.text.is_empty()
-        && !event.text.chars().any(char::is_control)
+pub(super) struct NormalizedText {
+    /// Text the key inserts into the composition.
+    pub(super) text: String,
+    /// Logical key text after daemon-side Japanese symbol normalization.
+    pub(super) logical: String,
+}
+
+pub(super) fn valid_event_text(event: &protocol::KeyEvent, text: &str) -> bool {
+    !text.is_empty()
+        && !text.chars().any(char::is_control)
         && !event.input.chars().any(char::is_control)
-        && !event.intention.chars().any(char::is_control)
+        && !event.logical_text.chars().any(char::is_control)
 }
 
 pub(super) fn option_direct_input_text(
     event: &protocol::KeyEvent,
     type_backslash: bool,
 ) -> Option<String> {
-    let input = if !event.intention.is_empty() {
-        event.intention.as_str()
-    } else if !event.input.is_empty() {
-        event.input.as_str()
+    let input = if !event.logical_text.is_empty() {
+        event.logical_text.as_str()
     } else {
-        event.text.as_str()
+        event.input.as_str()
     };
     if input.is_empty() || input.chars().any(char::is_control) {
         return None;
@@ -34,18 +39,20 @@ pub(super) fn option_direct_input_text(
     Some(to_full_width(normalized))
 }
 
-pub(super) fn normalize_input_event(event: &mut protocol::KeyEvent, behavior: InputBehavior) {
+pub(super) fn normalize_input_event(
+    event: &protocol::KeyEvent,
+    behavior: InputBehavior,
+) -> NormalizedText {
     if protocol::UserAction::try_from(event.action) != Ok(protocol::UserAction::Input) {
-        return;
+        return NormalizedText {
+            text: event.input.clone(),
+            logical: event.logical_text.clone(),
+        };
     }
-    let input = if event.input.is_empty() {
-        event.text.as_str()
-    } else {
-        event.input.as_str()
-    };
+    let input = event.input.as_str();
     // Option shortcuts use the logical key; ordinary input keeps its generated glyph.
-    let logical = if event.option && !event.intention.is_empty() {
-        event.intention.as_str()
+    let logical = if event.option && !event.logical_text.is_empty() {
+        event.logical_text.as_str()
     } else {
         input
     };
@@ -64,15 +71,20 @@ pub(super) fn normalize_input_event(event: &mut protocol::KeyEvent, behavior: In
         _ => japanese_symbol_intention(input),
     };
     if let Some(normalized) = normalized {
-        event.text = normalized.to_owned();
-        event.intention = normalized.to_owned();
-    } else if event.option
-        && !input.is_empty()
-        && input.chars().all(|character| !character.is_control())
-    {
-        let generated = input.to_owned();
-        event.text.clone_from(&generated);
-        event.intention = generated;
+        return NormalizedText {
+            text: normalized.to_owned(),
+            logical: normalized.to_owned(),
+        };
+    }
+    if event.option && !input.is_empty() && !input.chars().any(char::is_control) {
+        return NormalizedText {
+            text: input.to_owned(),
+            logical: input.to_owned(),
+        };
+    }
+    NormalizedText {
+        text: input.to_owned(),
+        logical: event.logical_text.clone(),
     }
 }
 

@@ -17,6 +17,7 @@ pub(super) enum InputMode {
     Composing,
     Previewing,
     Selecting,
+    TypoCorrection,
     Unicode,
 }
 
@@ -63,6 +64,8 @@ pub(super) struct SessionState {
     pub(super) request_options: RequestOptions,
     pub(super) live_candidate: Option<ConverterCandidate>,
     pub(super) typo_corrections: Vec<LmTypoCandidate>,
+    pub(super) typo_selection: usize,
+    pub(super) typo_return_mode: InputMode,
     pub(super) lm_typo_available: bool,
     pub(super) learning_available: bool,
     pub(super) learning_writable: bool,
@@ -72,6 +75,37 @@ pub(super) struct SessionState {
 }
 
 impl SessionState {
+    pub(super) fn begin_typo_correction(&mut self, candidates: Vec<LmTypoCandidate>) {
+        if self.input_mode != InputMode::TypoCorrection {
+            self.typo_return_mode = self.input_mode;
+        }
+        self.typo_corrections = candidates;
+        self.typo_selection = 0;
+        self.input_mode = InputMode::TypoCorrection;
+    }
+
+    pub(super) fn exit_typo_correction(&mut self) {
+        if self.input_mode == InputMode::TypoCorrection {
+            self.input_mode = self.typo_return_mode;
+        }
+        self.typo_corrections.clear();
+        self.typo_selection = 0;
+        self.typo_return_mode = InputMode::None;
+    }
+
+    /// Moves within the typo list without wrapping, clamping at either end.
+    pub(super) fn move_typo_selection(&mut self, delta: isize) {
+        if self.typo_corrections.is_empty() {
+            self.typo_selection = 0;
+            return;
+        }
+        self.typo_selection = if delta >= 0 {
+            (self.typo_selection + delta as usize).min(self.typo_corrections.len() - 1)
+        } else {
+            self.typo_selection.saturating_sub(delta.unsigned_abs())
+        };
+    }
+
     pub(super) fn clear_presentation(&mut self) {
         self.selected_candidate = 0;
         self.display_candidates.clear();
@@ -89,6 +123,8 @@ impl SessionState {
         self.backspace_correction = None;
         self.clear_presentation();
         self.typo_corrections.clear();
+        self.typo_selection = 0;
+        self.typo_return_mode = InputMode::None;
         self.zenz_cache = ZenzConversionCache::default();
         self.unicode_input.clear();
     }
@@ -103,11 +139,13 @@ pub(super) struct SurroundingContext {
 pub(super) fn insert_event(
     session: &mut SessionState,
     event: &protocol::KeyEvent,
+    text: &str,
+    logical: &str,
     tables: &InputTableRegistry,
 ) {
     if session.input_language == InputLanguage::English {
         let input = if event.input.is_empty() {
-            event.text.as_str()
+            text
         } else {
             event.input.as_str()
         };
@@ -116,16 +154,14 @@ pub(super) fn insert_event(
             .insert_str(input, ConverterInputStyle::Direct, tables);
         return;
     }
-    if matches!(session.input_style, ConverterInputStyle::Mapped(_))
-        && (!event.input.is_empty() || !event.intention.is_empty())
-    {
+    if matches!(session.input_style, ConverterInputStyle::Mapped(_)) && !logical.is_empty() {
         let input = if event.input.is_empty() {
-            event.text.clone()
+            text
         } else {
-            event.input.clone()
+            event.input.as_str()
         };
         session.conversion.insert_key(
-            (!event.intention.is_empty()).then(|| event.intention.clone()),
+            (!logical.is_empty()).then(|| logical.to_owned()),
             input,
             event.shift.then_some(InputModifier::Shift),
             session.input_style.clone(),
@@ -134,7 +170,7 @@ pub(super) fn insert_event(
     } else {
         session
             .conversion
-            .insert_str(&event.text, session.input_style.clone(), tables);
+            .insert_str(text, session.input_style.clone(), tables);
     }
 }
 
@@ -233,32 +269,6 @@ pub(super) fn input_prediction(
             candidate: Some(candidate.clone()),
         })
     })
-}
-
-pub(super) fn page_candidates(session: &mut SessionState, page: protocol::PageCandidates) -> bool {
-    let count = active_candidate_count(session);
-    if page.page_size == 0 {
-        return false;
-    }
-    if count == 0 {
-        return true;
-    }
-    let page_size = page.page_size as usize;
-    session.selected_candidate =
-        match protocol::page_candidates::Direction::try_from(page.direction) {
-            Ok(protocol::page_candidates::Direction::Previous) => {
-                session.selected_candidate.saturating_sub(page_size)
-            }
-            Ok(protocol::page_candidates::Direction::Next) => {
-                (session.selected_candidate + page_size).min(count - 1)
-            }
-            _ => return false,
-        };
-    true
-}
-
-pub(super) fn active_candidate_count(session: &SessionState) -> usize {
-    session.display_candidates.len()
 }
 
 /// Exposes desktop representation candidates progressively above the first one.

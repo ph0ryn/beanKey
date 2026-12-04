@@ -1,14 +1,19 @@
 use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::Command;
 use std::thread;
 
-use beankey_daemon::protocol::envelope::Payload;
+use beankey_daemon::protocol::envelope::Body;
+use beankey_daemon::protocol::protocol_error::Code;
+use beankey_daemon::protocol::request::Payload;
+use beankey_daemon::protocol::response::Payload as ResponsePayload;
 use beankey_daemon::{
     DaemonServer, Engine, PROTOCOL_VERSION, protocol, read_envelope, write_envelope,
 };
+use prost::Message;
 use tempfile::TempDir;
 
 fn dictionary_root() -> PathBuf {
@@ -21,17 +26,22 @@ fn envelope(request_id: u64, payload: Payload) -> protocol::Envelope {
         protocol_version: PROTOCOL_VERSION,
         request_id,
         session_id: "shared-external-id".into(),
-        payload: Some(payload),
-        trace: Vec::new(),
+        body: Some(Body::Request(protocol::Request {
+            payload: Some(payload),
+        })),
     }
 }
 
 fn request(stream: &mut UnixStream, envelope: protocol::Envelope) -> protocol::StateResponse {
     write_envelope(stream, &envelope).unwrap();
-    match read_envelope(stream).unwrap().payload.unwrap() {
-        Payload::StateResponse(response) => response,
-        Payload::ProtocolError(error) => panic!("protocol error: {}", error.message),
-        _ => panic!("unexpected daemon response"),
+    match read_envelope(stream).unwrap().body.unwrap() {
+        Body::Response(response) => match response.payload.unwrap() {
+            ResponsePayload::StateResponse(state) => state,
+            ResponsePayload::ProtocolError(error) => {
+                panic!("protocol error: {}", error.message)
+            }
+        },
+        _ => panic!("unexpected daemon response body"),
     }
 }
 
@@ -55,10 +65,7 @@ fn serves_isolated_connections_and_exits_after_the_last_disconnect() {
             envelope(
                 1,
                 Payload::StartSession(protocol::StartSession {
-                    input_style: protocol::InputStyle::Direct as i32,
                     surrounding_text: None,
-                    keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-                    custom_input_table: String::new(),
                 }),
             ),
         );
@@ -69,7 +76,7 @@ fn serves_isolated_connections_and_exits_after_the_last_disconnect() {
             2,
             Payload::KeyEvent(protocol::KeyEvent {
                 action: protocol::UserAction::Input as i32,
-                text: "あ".into(),
+                input: "あ".into(),
                 ..Default::default()
             }),
         ),
@@ -80,7 +87,7 @@ fn serves_isolated_connections_and_exits_after_the_last_disconnect() {
             2,
             Payload::KeyEvent(protocol::KeyEvent {
                 action: protocol::UserAction::Input as i32,
-                text: "い".into(),
+                input: "い".into(),
                 ..Default::default()
             }),
         ),
@@ -150,4 +157,67 @@ fn duplicate_launch_checks_the_lock_before_opening_resources() {
     );
     assert!(!learning.exists());
     assert!(!socket.exists());
+}
+
+#[test]
+fn rejects_a_v1_envelope_with_an_unsupported_version_error() {
+    let runtime = TempDir::new().unwrap();
+    let socket = runtime.path().join("beankey/daemon.sock");
+    let server = DaemonServer::bind(
+        Engine::open(dictionary_root()).unwrap(),
+        runtime.path(),
+        "beankey/daemon.sock",
+    )
+    .unwrap();
+    let worker = thread::spawn(move || server.run().unwrap());
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+
+    // A v1 peer frames an Envelope with protocol_version = 1 even though the
+    // v2 daemon only decodes v2 bodies.
+    let v1 = protocol::Envelope {
+        protocol_version: 1,
+        request_id: 7,
+        session_id: "v1-peer".into(),
+        body: Some(Body::Request(protocol::Request {
+            payload: Some(Payload::ResetSession(protocol::ResetSession {})),
+        })),
+    };
+    let payload = v1.encode_to_vec();
+    let mut size = payload.len();
+    let mut prefix = Vec::new();
+    loop {
+        let mut byte = u8::try_from(size & 0x7f).unwrap();
+        size >>= 7;
+        if size != 0 {
+            byte |= 0x80;
+        }
+        prefix.push(byte);
+        if size == 0 {
+            break;
+        }
+    }
+    stream.write_all(&prefix).unwrap();
+    stream.write_all(&payload).unwrap();
+
+    let reply = read_envelope(&mut stream).unwrap();
+    assert_eq!(reply.protocol_version, PROTOCOL_VERSION);
+    assert_eq!(reply.request_id, 0);
+    assert!(reply.session_id.is_empty());
+    match reply.body {
+        Some(Body::Response(response)) => match response.payload {
+            Some(ResponsePayload::ProtocolError(error)) => {
+                assert_eq!(error.code, Code::UnsupportedVersion as i32);
+                assert!(error.message.contains('1'));
+            }
+            other => panic!("unexpected response payload: {other:?}"),
+        },
+        other => panic!("unexpected response body: {other:?}"),
+    }
+    let mut trailing = [0_u8; 1];
+    assert_eq!(stream.read(&mut trailing).unwrap(), 0);
+    drop(stream);
+    worker.join().unwrap();
 }

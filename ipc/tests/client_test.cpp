@@ -10,6 +10,7 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -17,6 +18,10 @@
 #include <thread>
 
 namespace {
+
+using beankey::Client;
+using beankey::ClientErrorKind;
+using beankey::ClientResponse;
 
 int closeOnExec(int descriptor) {
   if (descriptor < 0) {
@@ -100,6 +105,39 @@ void writeFrame(int socket, const std::string &payload) {
   assert(writeAll(socket, payload.data(), payload.size()));
 }
 
+beankey::v2::Envelope makeRequest(std::uint64_t requestId,
+                                  const std::string &sessionId) {
+  beankey::v2::Envelope request;
+  request.set_protocol_version(Client::kProtocolVersion);
+  request.set_request_id(requestId);
+  request.set_session_id(sessionId);
+  request.mutable_request()->mutable_reset_session();
+  return request;
+}
+
+beankey::v2::Envelope makeStateResponse(const beankey::v2::Envelope &request) {
+  beankey::v2::Envelope response;
+  response.set_protocol_version(request.protocol_version());
+  response.set_request_id(request.request_id());
+  response.set_session_id(request.session_id());
+  auto *state = response.mutable_response()->mutable_state_response();
+  state->set_consumed(true);
+  state->set_preedit("かな");
+  return response;
+}
+
+int openListener(const std::string &socketPath, sockaddr_un &address) {
+  const int listener = createListenerSocket();
+  assert(listener >= 0);
+  address = sockaddr_un{};
+  address.sun_family = AF_UNIX;
+  std::memcpy(address.sun_path, socketPath.c_str(), socketPath.size() + 1);
+  assert(bind(listener, reinterpret_cast<const sockaddr *>(&address),
+              sizeof(address)) == 0);
+  assert(listen(listener, 1) == 0);
+  return listener;
+}
+
 } // namespace
 
 int main() {
@@ -108,77 +146,63 @@ int main() {
   const char *directory = mkdtemp(directoryTemplate.data());
   assert(directory != nullptr);
   const std::string socketPath = std::string(directory) + "/daemon.sock";
-
-  const int listener = createListenerSocket();
-  assert(listener >= 0);
   sockaddr_un address{};
-  address.sun_family = AF_UNIX;
-  std::memcpy(address.sun_path, socketPath.c_str(), socketPath.size() + 1);
-  assert(bind(listener, reinterpret_cast<const sockaddr *>(&address),
-              sizeof(address)) == 0);
-  assert(listen(listener, 1) == 0);
 
-  std::thread server([listener] {
-    const int connection = acceptConnection(listener);
-    assert(connection >= 0);
-    beankey::v1::Envelope request;
-    assert(request.ParseFromString(readFrame(connection)));
-    beankey::v1::Envelope response;
-    response.set_protocol_version(request.protocol_version());
-    response.set_request_id(request.request_id());
-    response.set_session_id(request.session_id());
-    auto *state = response.mutable_state_response();
-    state->set_consumed(true);
-    state->set_preedit("かな");
-    std::string payload;
-    assert(response.SerializeToString(&payload));
-    writeFrame(connection, payload);
-    close(connection);
-    close(listener);
-  });
+  // A successful request returns the response envelope and keeps the socket.
+  {
+    const int listener = openListener(socketPath, address);
+    std::thread server([listener] {
+      const int connection = acceptConnection(listener);
+      assert(connection >= 0);
+      beankey::v2::Envelope request;
+      assert(request.ParseFromString(readFrame(connection)));
+      assert(request.body_case() == beankey::v2::Envelope::kRequest);
+      assert(request.request().payload_case() ==
+             beankey::v2::Request::kResetSession);
+      writeFrame(connection,
+                 makeStateResponse(request).SerializeAsString());
+      close(connection);
+      close(listener);
+    });
 
-  beankey::Client client(socketPath);
-  bool launched = false;
-  assert(client.ensureConnected([&launched] { launched = true; },
-                                std::chrono::milliseconds(500)));
-  assert(!launched);
-  beankey::v1::Envelope request;
-  request.set_protocol_version(1);
-  request.set_request_id(7);
-  request.set_session_id("client-test");
-  request.mutable_reset_session();
-  const auto response = client.request(request, std::chrono::milliseconds(500));
-  assert(response.has_value());
-  assert(response->request_id() == 7);
-  assert(response->state_response().consumed());
-  assert(response->state_response().preedit() == "かな");
-
-  server.join();
-  client.disconnect();
-  assert(unlink(socketPath.c_str()) == 0);
+    Client client(socketPath);
+    bool launched = false;
+    assert(client.ensureConnected([&launched] {
+      launched = true;
+      return true;
+    }, std::chrono::milliseconds(500)));
+    assert(!launched);
+    const auto request = makeRequest(7, "client-test");
+    const auto response = client.request(request, std::chrono::milliseconds(500));
+    assert(response.ok());
+    assert(response.kind == ClientErrorKind::None);
+    assert(response.envelope->request_id() == 7);
+    assert(response.envelope->response().state_response().consumed());
+    assert(response.envelope->response().state_response().preedit() == "かな");
+    assert(client.connected());
+    server.join();
+    client.disconnect();
+    assert(unlink(socketPath.c_str()) == 0);
+  }
 
   enum class ResponseCase {
     WrongVersion,
     WrongRequestId,
     WrongSessionId,
-    TypoCorrection,
-    ProtocolError
+    CorrelatedProtocolError,
+    ConnectionProtocolError,
   };
   for (const auto responseCase :
        {ResponseCase::WrongVersion, ResponseCase::WrongRequestId,
-        ResponseCase::WrongSessionId, ResponseCase::TypoCorrection,
-        ResponseCase::ProtocolError}) {
-    const int responseListener = createListenerSocket();
-    assert(responseListener >= 0);
-    assert(bind(responseListener, reinterpret_cast<const sockaddr *>(&address),
-                sizeof(address)) == 0);
-    assert(listen(responseListener, 1) == 0);
-    std::thread responseServer([responseListener, responseCase] {
-      const int connection = acceptConnection(responseListener);
+        ResponseCase::WrongSessionId, ResponseCase::CorrelatedProtocolError,
+        ResponseCase::ConnectionProtocolError}) {
+    const int listener = openListener(socketPath, address);
+    std::thread server([listener, responseCase] {
+      const int connection = acceptConnection(listener);
       assert(connection >= 0);
-      beankey::v1::Envelope response;
-      assert(response.ParseFromString(readFrame(connection)));
-      response.mutable_state_response()->set_consumed(true);
+      beankey::v2::Envelope request;
+      assert(request.ParseFromString(readFrame(connection)));
+      auto response = makeStateResponse(request);
       switch (responseCase) {
       case ResponseCase::WrongVersion:
         response.set_protocol_version(response.protocol_version() + 1);
@@ -189,107 +213,182 @@ int main() {
       case ResponseCase::WrongSessionId:
         response.set_session_id(response.session_id() + "-other");
         break;
-      case ResponseCase::TypoCorrection:
-        response.mutable_typo_correction_response();
+      case ResponseCase::CorrelatedProtocolError:
+        *response.mutable_response()->mutable_protocol_error() = [] {
+          beankey::v2::ProtocolError error;
+          error.set_code(beankey::v2::ProtocolError::CODE_UNKNOWN_SESSION);
+          error.set_message("unknown session");
+          return error;
+        }();
         break;
-      case ResponseCase::ProtocolError:
-        response.mutable_protocol_error()->set_code(
-            beankey::v1::ProtocolError::CODE_INTERNAL);
+      case ResponseCase::ConnectionProtocolError:
+        // Connection-level errors carry request_id 0 and must survive the
+        // request-id check as a typed protocol failure.
+        response.set_request_id(0);
+        response.set_session_id("");
+        response.mutable_response()->mutable_protocol_error()->set_code(
+            beankey::v2::ProtocolError::CODE_UNSUPPORTED_VERSION);
+        response.mutable_response()->mutable_protocol_error()->set_message(
+            "unsupported protocol version 1");
         break;
       }
       writeFrame(connection, response.SerializeAsString());
       close(connection);
-      close(responseListener);
+      close(listener);
     });
-    beankey::Client responseClient(socketPath);
-    assert(responseClient.ensureConnected([] {}, std::chrono::milliseconds(500)));
-    const auto reply =
-        responseClient.request(request, std::chrono::milliseconds(500));
-    if (responseCase == ResponseCase::TypoCorrection ||
-        responseCase == ResponseCase::ProtocolError) {
-      assert(reply && responseClient.connected());
-      assert(reply->has_typo_correction_response() ==
-             (responseCase == ResponseCase::TypoCorrection));
-      assert(reply->has_protocol_error() ==
-             (responseCase == ResponseCase::ProtocolError));
-    } else {
-      assert(!reply && !responseClient.connected());
+    Client client(socketPath);
+    assert(client.ensureConnected([] { return true; },
+                                  std::chrono::milliseconds(500)));
+    const auto request = makeRequest(9, "response-case");
+    const auto reply = client.request(request, std::chrono::milliseconds(500));
+    assert(reply.kind == ClientErrorKind::Protocol);
+    assert(reply.error.has_value());
+    assert(!reply.ok());
+    switch (responseCase) {
+    case ResponseCase::WrongVersion:
+    case ResponseCase::WrongRequestId:
+    case ResponseCase::WrongSessionId:
+      assert(reply.connectionLevel);
+      assert(reply.error->code() == beankey::v2::ProtocolError::CODE_INVALID_PAYLOAD);
+      assert(!client.connected());
+      break;
+    case ResponseCase::CorrelatedProtocolError:
+      assert(!reply.connectionLevel);
+      assert(reply.error->code() == beankey::v2::ProtocolError::CODE_UNKNOWN_SESSION);
+      assert(reply.envelope.has_value());
+      assert(client.connected());
+      break;
+    case ResponseCase::ConnectionProtocolError:
+      assert(reply.connectionLevel);
+      assert(reply.error->code() ==
+             beankey::v2::ProtocolError::CODE_UNSUPPORTED_VERSION);
+      assert(reply.error->message().find('1') != std::string::npos);
+      assert(!client.connected());
+      break;
     }
-    responseServer.join();
+    server.join();
     assert(unlink(socketPath.c_str()) == 0);
   }
 
-  const int oversizedListener = createListenerSocket();
-  assert(oversizedListener >= 0);
-  assert(bind(oversizedListener, reinterpret_cast<const sockaddr *>(&address),
-              sizeof(address)) == 0);
-  assert(listen(oversizedListener, 1) == 0);
-  std::thread oversizedServer([oversizedListener] {
-    const int connection = acceptConnection(oversizedListener);
-    assert(connection >= 0);
-    assert(!readFrame(connection).empty());
-    writeLength(connection, static_cast<std::uint32_t>(
-                                beankey::Client::kMaximumMessageSize + 1));
-    close(connection);
-    close(oversizedListener);
-  });
-  beankey::Client oversized(socketPath);
-  assert(oversized.ensureConnected([] {}, std::chrono::milliseconds(500)));
-  assert(!oversized.request(request, std::chrono::milliseconds(500)));
-  assert(!oversized.connected());
-  oversizedServer.join();
-  assert(unlink(socketPath.c_str()) == 0);
+  // A frame longer than the shared 1 MiB limit is a protocol failure.
+  {
+    const int listener = openListener(socketPath, address);
+    std::thread server([listener] {
+      const int connection = acceptConnection(listener);
+      assert(connection >= 0);
+      assert(!readFrame(connection).empty());
+      writeLength(connection, static_cast<std::uint32_t>(
+                                  Client::kMaximumMessageSize + 1));
+      close(connection);
+      close(listener);
+    });
+    Client client(socketPath);
+    assert(client.ensureConnected([] { return true; },
+                                  std::chrono::milliseconds(500)));
+    const auto reply =
+        client.request(makeRequest(1, "oversized"), std::chrono::milliseconds(500));
+    assert(reply.kind == ClientErrorKind::Protocol);
+    assert(reply.connectionLevel);
+    assert(reply.error->code() == beankey::v2::ProtocolError::CODE_MESSAGE_TOO_LARGE);
+    assert(!client.connected());
+    server.join();
+    assert(unlink(socketPath.c_str()) == 0);
+  }
 
-  const int malformedListener = createListenerSocket();
-  assert(malformedListener >= 0);
-  assert(bind(malformedListener, reinterpret_cast<const sockaddr *>(&address),
-              sizeof(address)) == 0);
-  assert(listen(malformedListener, 1) == 0);
-  std::thread malformedServer([malformedListener] {
-    const int connection = acceptConnection(malformedListener);
-    assert(connection >= 0);
-    assert(!readFrame(connection).empty());
-    writeFrame(connection, std::string(1, static_cast<char>(0xff)));
-    close(connection);
-    close(malformedListener);
-  });
-  beankey::Client malformed(socketPath);
-  assert(malformed.ensureConnected([] {}, std::chrono::milliseconds(500)));
-  assert(!malformed.request(request, std::chrono::milliseconds(500)));
-  assert(!malformed.connected());
-  malformedServer.join();
-  assert(unlink(socketPath.c_str()) == 0);
+  // A malformed protobuf payload is a protocol failure, not a timeout.
+  {
+    const int listener = openListener(socketPath, address);
+    std::thread server([listener] {
+      const int connection = acceptConnection(listener);
+      assert(connection >= 0);
+      assert(!readFrame(connection).empty());
+      writeFrame(connection, std::string(1, static_cast<char>(0xff)));
+      close(connection);
+      close(listener);
+    });
+    Client client(socketPath);
+    assert(client.ensureConnected([] { return true; },
+                                  std::chrono::milliseconds(500)));
+    const auto reply =
+        client.request(makeRequest(1, "malformed"), std::chrono::milliseconds(500));
+    assert(reply.kind == ClientErrorKind::Protocol);
+    assert(reply.connectionLevel);
+    assert(!client.connected());
+    server.join();
+    assert(unlink(socketPath.c_str()) == 0);
+  }
 
   for (const auto terminal :
        std::array<std::uint8_t, 4>{0x10, 0x7f, 0x80, 0xff}) {
-    const int invalidLengthListener = createListenerSocket();
-    assert(invalidLengthListener >= 0);
-    assert(bind(invalidLengthListener, reinterpret_cast<const sockaddr *>(&address),
-                sizeof(address)) == 0);
-    assert(listen(invalidLengthListener, 1) == 0);
-    std::thread invalidLengthServer([invalidLengthListener, terminal] {
-      const int connection = acceptConnection(invalidLengthListener);
+    const int listener = openListener(socketPath, address);
+    std::thread server([listener, terminal] {
+      const int connection = acceptConnection(listener);
       assert(connection >= 0);
       assert(!readFrame(connection).empty());
       const std::array<std::uint8_t, 5> prefix{0x80, 0x80, 0x80, 0x80, terminal};
       assert(writeAll(connection, prefix.data(), prefix.size()));
       close(connection);
-      close(invalidLengthListener);
+      close(listener);
     });
-    beankey::Client invalidLength(socketPath);
-    assert(invalidLength.ensureConnected([] {}, std::chrono::milliseconds(500)));
-    assert(!invalidLength.request(request, std::chrono::milliseconds(500)));
-    assert(!invalidLength.connected());
-    invalidLengthServer.join();
+    Client client(socketPath);
+    assert(client.ensureConnected([] { return true; },
+                                  std::chrono::milliseconds(500)));
+    const auto reply =
+        client.request(makeRequest(1, "invalid-length"), std::chrono::milliseconds(500));
+    assert(reply.kind == ClientErrorKind::Protocol);
+    assert(reply.connectionLevel);
+    assert(!client.connected());
+    server.join();
     assert(unlink(socketPath.c_str()) == 0);
   }
 
-  assert(rmdir(directory) == 0);
+  // A zero-timeout readiness probe still connects to a live daemon instead of
+  // failing before the nonblocking connect can complete.
+  {
+    const int listener = openListener(socketPath, address);
+    std::thread server([listener] {
+      const int connection = acceptConnection(listener);
+      assert(connection >= 0);
+      assert(!readFrame(connection).empty());
+      const auto request = makeRequest(3, "zero-timeout");
+      auto response = makeStateResponse(request);
+      writeFrame(connection, response.SerializeAsString());
+      close(connection);
+      close(listener);
+    });
+    Client client(socketPath);
+    assert(client.ensureConnected([] { return true; },
+                                  std::chrono::milliseconds(0)));
+    const auto reply = client.request(makeRequest(3, "zero-timeout"),
+                                      std::chrono::milliseconds(500));
+    assert(reply.ok());
+    server.join();
+    client.disconnect();
+    assert(unlink(socketPath.c_str()) == 0);
+  }
+
+  // A launcher that reports failure aborts the startup wait immediately.
+  {
+    bool launched = false;
+    Client client(socketPath);
+    const auto start = std::chrono::steady_clock::now();
+    assert(!client.ensureConnected([&launched] {
+      launched = true;
+      return false;
+    }, std::chrono::seconds(30)));
+    assert(launched);
+    assert(std::chrono::steady_clock::now() - start <
+           std::chrono::seconds(2));
+  }
 
   bool missingLaunch = false;
-  beankey::Client missing(socketPath);
-  assert(!missing.ensureConnected([&missingLaunch] { missingLaunch = true; },
-                                  std::chrono::milliseconds(50)));
+  Client missing(socketPath);
+  assert(!missing.ensureConnected([&missingLaunch] {
+    missingLaunch = true;
+    return true;
+  }, std::chrono::milliseconds(50)));
   assert(missingLaunch);
+
+  assert(rmdir(directory) == 0);
   return 0;
 }

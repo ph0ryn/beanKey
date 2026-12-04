@@ -41,8 +41,8 @@ std::optional<NSUInteger> scalarOffset(NSString *text, NSUInteger utf16) {
   return scalars;
 }
 
-v1::SurroundingText surroundingText(id<IMKTextInput> client) {
-  v1::SurroundingText result;
+v2::SurroundingText surroundingText(id<IMKTextInput> client) {
+  v2::SurroundingText result;
   NSRange selection = [client selectedRange];
   const NSRange marked = [client markedRange];
   const bool composing = marked.location != NSNotFound &&
@@ -84,7 +84,7 @@ v1::SurroundingText surroundingText(id<IMKTextInput> client) {
   return result;
 }
 
-bool applyText(const v1::StateResponse &state, id<IMKTextInput> client,
+bool applyText(const v2::StateResponse &state, id<IMKTextInput> client,
                bool previousMarked) {
   NSString *preedit = string(state.preedit());
   NSString *commit = string(state.commit());

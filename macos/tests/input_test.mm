@@ -25,7 +25,7 @@ NSEvent *event(unsigned short code, NSString *characters, NSString *raw,
                            keyCode:code];
 }
 void controlShortcuts() {
-  using namespace beankey::v1;
+  using namespace beankey::v2;
   struct Shortcut {
     unsigned short code;
     NSString *logical;
@@ -52,8 +52,7 @@ void controlShortcuts() {
                         bool shift) {
     const auto key = beankey::macos::keyEvent(
         event(code, logical, logical, modifiers));
-    require(key.action() == action && key.shift() == shift &&
-                key.text().empty() && !key.option(),
+    require(key.action() == action && key.shift() == shift && !key.option(),
             "Control shortcut matches pinned Desktop action and modifiers");
   };
   for (const auto &shortcut : shortcuts) {
@@ -115,53 +114,51 @@ int main() {
     require(!macos::utf16Offset(text, 10),
             "Reject out of range scalar offsets");
     const auto hyphen = macos::keyEvent(event(kVK_ANSI_Minus, @"-", @"-"));
-    require(hyphen.action() == v1::USER_ACTION_INPUT && hyphen.text() == "-" &&
-                hyphen.input() == "-" && hyphen.intention() == "-",
+    require(hyphen.action() == v2::USER_ACTION_INPUT &&
+                hyphen.input() == "-" && hyphen.logical_text() == "-",
             "Hyphen reaches the daemon without Japanese normalization");
     require(macos::keyEvent(event(kVK_Return, @"\r", @"\r")).action() ==
-                v1::USER_ACTION_ENTER,
+                v2::USER_ACTION_ENTER,
             "Return");
     require(macos::keyEvent(event(kVK_ForwardDelete, @"", @"")).action() ==
-                v1::USER_ACTION_UNSPECIFIED,
+                v2::USER_ACTION_UNSPECIFIED,
             "Forward delete passes through like Fcitx5");
     require(macos::keyEvent(
                 event(kVK_ANSI_U, @"U", @"U",
                       NSEventModifierFlagControl | NSEventModifierFlagShift))
-                    .action() == v1::USER_ACTION_START_UNICODE_INPUT,
+                    .action() == v2::USER_ACTION_START_UNICODE_INPUT,
             "Ctrl Shift U");
     const auto option = macos::keyEvent(
         event(kVK_ANSI_A, @"å", @"a", NSEventModifierFlagOption));
-    require(option.action() == v1::USER_ACTION_INPUT && option.option() &&
-                option.input() == "å" && option.intention() == "a" &&
-                option.text().empty(),
+    require(option.action() == v2::USER_ACTION_INPUT && option.option() &&
+                option.input() == "å" && option.logical_text() == "a",
             "Option preserves generated text separately from its logical key");
     const auto shiftedOption = macos::keyEvent(
         event(kVK_ANSI_A, @"Å", @"A",
               NSEventModifierFlagOption | NSEventModifierFlagShift));
     require(shiftedOption.option() && shiftedOption.shift() &&
                 shiftedOption.input() == "Å" &&
-                shiftedOption.intention() == "A" &&
-                shiftedOption.text().empty(),
+                shiftedOption.logical_text() == "A",
             "Shift Option preserves generated text and shifted logical text");
     const auto optionMinus = macos::keyEvent(
         event(kVK_ANSI_Minus, @"¯", @"-", NSEventModifierFlagOption));
-    require(optionMinus.input() == "¯" && optionMinus.intention() == "-",
+    require(optionMinus.input() == "¯" && optionMinus.logical_text() == "-",
             "Option punctuation remains generated input until daemon handling");
     const auto shiftedOptionPeriod = macos::keyEvent(
         event(kVK_ANSI_Period, @"˘", @">",
               NSEventModifierFlagOption | NSEventModifierFlagShift));
     require(shiftedOptionPeriod.input() == "˘" &&
-                shiftedOptionPeriod.intention() == ">",
+                shiftedOptionPeriod.logical_text() == ">",
             "Option-stripped punctuation retains Shift for direct fullwidth");
     require(macos::keyEvent(
                 event(kVK_ANSI_C, @"c", @"c", NSEventModifierFlagCommand))
-                    .action() == v1::USER_ACTION_UNSPECIFIED,
+                    .action() == v2::USER_ACTION_UNSPECIFIED,
             "Command shortcuts pass through");
     require(macos::keyEvent(event(kVK_JIS_Kana, @"", @"")).action() ==
-                v1::USER_ACTION_KANA,
+                v2::USER_ACTION_KANA,
             "Kana key");
     require(macos::keyEvent(event(kVK_JIS_Eisu, @"", @"")).action() ==
-                v1::USER_ACTION_EISU,
+                v2::USER_ACTION_EISU,
             "Eisu key");
     require(macos::keyEvent(
                 event(kVK_ANSI_I, @"i", @"i", NSEventModifierFlagControl))

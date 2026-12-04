@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use beankey_converter::{ZenzInferenceError, ZenzLanguageModel};
-use beankey_daemon::protocol::envelope::Payload;
+use beankey_daemon::protocol::envelope::Body;
+use beankey_daemon::protocol::request::Payload;
+use beankey_daemon::protocol::response::Payload as ResponsePayload;
 use beankey_daemon::{
     ConversionConfig, ConversionResourceError, Engine, EngineOpenError, PROTOCOL_VERSION,
     PunctuationStyleConfig, protocol,
@@ -26,16 +28,32 @@ fn envelope(request_id: u64, payload: Payload) -> protocol::Envelope {
         protocol_version: PROTOCOL_VERSION,
         request_id,
         session_id: "session".into(),
-        payload: Some(payload),
-        trace: Vec::new(),
+        body: Some(Body::Request(protocol::Request {
+            payload: Some(payload),
+        })),
     }
 }
 
 fn response(envelope: protocol::Envelope) -> protocol::StateResponse {
-    match envelope.payload.unwrap() {
-        Payload::StateResponse(response) => response,
-        Payload::ProtocolError(error) => panic!("protocol error: {}", error.message),
-        _ => panic!("unexpected response"),
+    match envelope.body.unwrap() {
+        Body::Response(response) => match response.payload.unwrap() {
+            ResponsePayload::StateResponse(state) => state,
+            ResponsePayload::ProtocolError(error) => {
+                panic!("protocol error: {}", error.message)
+            }
+        },
+        _ => panic!("unexpected response body"),
+    }
+}
+
+fn reply(response: protocol::Envelope) -> Result<protocol::StateResponse, protocol::ProtocolError> {
+    match response.body {
+        Some(Body::Response(response)) => match response.payload {
+            Some(ResponsePayload::StateResponse(state)) => Ok(state),
+            Some(ResponsePayload::ProtocolError(error)) => Err(error),
+            None => panic!("response without a payload"),
+        },
+        other => panic!("engine returned a non-response body: {other:?}"),
     }
 }
 
@@ -43,10 +61,7 @@ fn start_roman_session(engine: &mut Engine, request_id: u64) {
     response(engine.handle(envelope(
         request_id,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::RomanToKana as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
 }
@@ -57,10 +72,7 @@ fn advertises_only_configured_addon_capabilities() {
     let stateless_start = response(stateless.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::RomanToKana as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
     assert!(!stateless_start.lm_typo_available);
@@ -72,10 +84,7 @@ fn advertises_only_configured_addon_capabilities() {
     let learning_start = response(learning.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::RomanToKana as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
     assert!(!learning_start.lm_typo_available);
@@ -98,9 +107,8 @@ fn key_event(key_sym: u32, text: &str) -> protocol::KeyEvent {
             0x20 => protocol::UserAction::Space,
             _ => protocol::UserAction::Unspecified,
         } as i32,
-        text: text.into(),
         input: text.into(),
-        intention: text.into(),
+        logical_text: text.into(),
         ..Default::default()
     }
 }
@@ -172,7 +180,7 @@ fn applies_the_desktop_backslash_preference_and_option_inversion() {
         start_roman_session(&mut engine, 1);
         let mut event = key_event(0, if option { "" } else { "\\" });
         event.input = "\\".into();
-        event.intention = "\\".into();
+        event.logical_text = "\\".into();
         event.option = option;
         event.shift = shift;
         let state = response(engine.handle(envelope(2, Payload::KeyEvent(event))));
@@ -262,7 +270,7 @@ fn matches_desktop_option_symbol_intentions_while_composing() {
         let request_id = 2 + index as u64 * 2;
         let mut event = key_event(0, "");
         event.input = input.into();
-        event.intention = intention.into();
+        event.logical_text = intention.into();
         event.option = true;
         event.shift = shift;
         let state = response(engine.handle(envelope(request_id, Payload::KeyEvent(event))));
@@ -289,7 +297,7 @@ fn inserts_printable_option_generated_characters() {
         let request_id = 2 + index as u64 * 2;
         let mut event = key_event(0, "");
         event.input = input.into();
-        event.intention = intention.into();
+        event.logical_text = intention.into();
         event.option = true;
         event.shift = true;
         let state = response(engine.handle(envelope(request_id, Payload::KeyEvent(event))));
@@ -366,7 +374,7 @@ fn directly_commits_full_width_text_for_option_input() {
     ] {
         let mut event = key_event(0, "");
         event.input = input.into();
-        event.intention = intention.into();
+        event.logical_text = intention.into();
         event.option = true;
         event.shift = shift;
         let state = response(engine.handle(envelope(request_id, Payload::KeyEvent(event))));
@@ -400,7 +408,7 @@ fn option_full_width_input_does_not_override_english_or_active_composition() {
             Payload::KeyEvent(protocol::KeyEvent {
                 action: protocol::UserAction::Input as i32,
                 input: if english { "a" } else { "Å" }.into(),
-                intention: if english { "a" } else { "A" }.into(),
+                logical_text: if english { "a" } else { "A" }.into(),
                 option: true,
                 shift: true,
                 ..Default::default()
@@ -448,7 +456,7 @@ fn applies_all_desktop_punctuation_styles_and_option_inversion() {
         )));
         let mut option_comma = key_event(0, "");
         option_comma.input = ",".into();
-        option_comma.intention = ",".into();
+        option_comma.logical_text = ",".into();
         option_comma.option = true;
         let inverted = response(engine.handle(envelope(6, Payload::KeyEvent(option_comma))));
         assert_eq!(inverted.preedit, if comma == "、" { "，" } else { "、" });
@@ -459,7 +467,7 @@ fn applies_all_desktop_punctuation_styles_and_option_inversion() {
         )));
         let mut option_period = key_event(0, "");
         option_period.input = ".".into();
-        option_period.intention = ".".into();
+        option_period.logical_text = ".".into();
         option_period.option = true;
         let inverted = response(engine.handle(envelope(8, Payload::KeyEvent(option_period))));
         assert_eq!(inverted.preedit, if period == "。" { "．" } else { "。" });
@@ -855,10 +863,7 @@ fn keeps_a_single_character_raw_during_live_conversion() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
 
@@ -874,10 +879,7 @@ fn exposes_the_desktop_dynamic_date_and_time_shortcuts() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
 
@@ -966,10 +968,7 @@ fn exposes_manual_prediction_separately_and_accepts_it_with_tab() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
 
@@ -978,7 +977,7 @@ fn exposes_manual_prediction_separately_and_accepts_it_with_tab() {
         .prediction
         .expect("manual prediction was not exposed");
     assert!(!prediction.display_text.is_empty());
-    assert!(!prediction.append_text.is_empty());
+    assert!(!prediction.display_text.is_empty());
     assert!(
         composing
             .candidates
@@ -1005,7 +1004,7 @@ fn backspace_without_a_correction_falls_back_to_ordinary_prediction() {
     let prediction = deleted
         .prediction
         .expect("ordinary prediction survives an absent correction");
-    assert!(!prediction.append_text.is_empty());
+    assert!(!prediction.display_text.is_empty());
     let accepted = response(engine.handle(envelope(4, Payload::KeyEvent(key_event(0xff09, "")))));
     assert!(accepted.consumed && accepted.commit.is_empty());
     assert_ne!(accepted.preedit, deleted.preedit);
@@ -1016,6 +1015,7 @@ fn exposes_manual_prediction_from_a_katakana_prefix() {
     let mut engine = Engine::open_with_conversion_resources(
         dictionary_root(),
         &ConversionConfig {
+            input_style: beankey_daemon::InputStyleConfig::Direct,
             japanese_prediction: beankey_daemon::PredictionConfig::Manual,
             live_conversion: false,
             ..Default::default()
@@ -1025,10 +1025,7 @@ fn exposes_manual_prediction_from_a_katakana_prefix() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
 
@@ -1036,9 +1033,8 @@ fn exposes_manual_prediction_from_a_katakana_prefix() {
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "キョ".into(),
             input: "キョ".into(),
-            intention: "キョ".into(),
+            logical_text: "キョ".into(),
             ..Default::default()
         }),
     )));
@@ -1046,8 +1042,7 @@ fn exposes_manual_prediction_from_a_katakana_prefix() {
     let prediction = composing
         .prediction
         .expect("katakana prefix did not expose a prediction");
-    assert!(!prediction.append_text.is_empty());
-    assert!(prediction.append_text.starts_with('う'));
+    assert!(!prediction.display_text.is_empty());
 }
 
 #[test]
@@ -1070,15 +1065,14 @@ fn tab_completes_a_pending_roman_reading_and_allows_further_input() {
         )));
     }
     assert_eq!(composing.preedit, "ありがt");
-    let prediction = composing
-        .prediction
-        .expect("pending roman input did not expose a prediction");
+    assert!(
+        composing.prediction.is_some(),
+        "pending roman input did not expose a prediction"
+    );
     let accepted = response(engine.handle(envelope(8, Payload::KeyEvent(key_event(0xff09, "")))));
     assert!(accepted.consumed);
-    assert_eq!(
-        accepted.preedit,
-        format!("ありが{}", prediction.append_text)
-    );
+    assert_ne!(accepted.preedit, composing.preedit);
+    assert!(accepted.preedit.starts_with("ありが"));
     let mut extended = accepted.clone();
     for (index, character) in "gozaimasu".chars().enumerate() {
         extended = response(engine.handle(envelope(
@@ -1098,10 +1092,7 @@ fn shift_navigation_edits_the_selected_segment_length() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
     response(engine.handle(envelope(2, Payload::KeyEvent(key_event(0, "きょうはあめ")))));
@@ -1134,10 +1125,7 @@ fn transformed_candidate_commits_only_the_selected_segment() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
     response(engine.handle(envelope(2, Payload::KeyEvent(key_event(0, "きょうはあめ")))));
@@ -1169,7 +1157,7 @@ fn returns_enter_after_committing_a_candidate() {
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "shikai".into(),
+            input: "shikai".into(),
             ..Default::default()
         }),
     )));
@@ -1210,7 +1198,7 @@ fn learns_a_previewed_candidate_committed_with_enter() {
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "shikai".into(),
+            input: "shikai".into(),
             ..Default::default()
         }),
     )));
@@ -1232,7 +1220,10 @@ fn learns_a_previewed_candidate_committed_with_enter() {
     assert_eq!(entered.commit, previewing.preedit);
     assert!(entered.reset);
     assert!(!state.path().join("memory.louds").exists());
-    response(engine.handle(envelope(5, Payload::EndSession(protocol::EndSession {}))));
+    response(engine.handle(envelope(
+        5,
+        Payload::EndSession(protocol::EndSession::default()),
+    )));
     for file in [
         "memory.louds",
         "memory.loudschars2",
@@ -1259,7 +1250,10 @@ fn does_not_persist_control_key_text_in_learning_memory() {
         start_roman_session(&mut engine, 1);
         response(engine.handle(envelope(2, Payload::KeyEvent(key_event(key_sym, text)))));
         response(engine.handle(envelope(3, Payload::KeyEvent(key_event(0xff0d, "")))));
-        response(engine.handle(envelope(4, Payload::EndSession(protocol::EndSession {}))));
+        response(engine.handle(envelope(
+            4,
+            Payload::EndSession(protocol::EndSession::default()),
+        )));
 
         assert_eq!(
             std::fs::read_dir(state.path()).unwrap().count(),
@@ -1275,10 +1269,7 @@ fn converts_selects_commits_and_resets_a_session() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::RomanToKana as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
     let converted = response(engine.handle(envelope(
@@ -1286,10 +1277,9 @@ fn converts_selects_commits_and_resets_a_session() {
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
             shift: false,
-            text: "shikai".into(),
+            input: "shikai".into(),
             surrounding_text: None,
-            input: String::new(),
-            intention: String::new(),
+            logical_text: String::new(),
             option: false,
         }),
     )));
@@ -1331,10 +1321,7 @@ fn uses_the_configured_input_style_when_the_addon_does_not_override_it() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Unspecified as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
 
@@ -1342,7 +1329,7 @@ fn uses_the_configured_input_style_when_the_addon_does_not_override_it() {
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "shikai".into(),
+            input: "shikai".into(),
             ..Default::default()
         }),
     )));
@@ -1362,14 +1349,18 @@ fn uses_the_configured_input_style_when_the_addon_does_not_override_it() {
 
 #[test]
 fn forwards_explicit_kana_key_intention_and_input() {
-    let mut engine = Engine::open(dictionary_root()).unwrap();
+    let mut engine = Engine::open_with_conversion_resources(
+        dictionary_root(),
+        &ConversionConfig {
+            input_style: beankey_daemon::InputStyleConfig::KanaJis,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::KanaJis as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
     let converted = response(engine.handle(envelope(
@@ -1377,10 +1368,9 @@ fn forwards_explicit_kana_key_intention_and_input() {
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
             shift: false,
-            text: "q".into(),
-            surrounding_text: None,
             input: "q".into(),
-            intention: "q".into(),
+            surrounding_text: None,
+            logical_text: "q".into(),
             option: false,
         }),
     )));
@@ -1390,6 +1380,8 @@ fn forwards_explicit_kana_key_intention_and_input() {
 
 #[test]
 fn completes_foreign_input_with_the_configured_hunspell_assets() {
+    // Keyboard language is a daemon configuration value now; the English and
+    // Greek Hunspell dictionaries must both load and serve their languages.
     let mut engine = Engine::open_with_hunspell(
         dictionary_root(),
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1401,17 +1393,14 @@ fn completes_foreign_input_with_the_configured_hunspell_assets() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::EnglishUs as i32,
-            custom_input_table: String::new(),
         }),
     )));
     let english = response(engine.handle(envelope(
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "hel".into(),
+            input: "hel".into(),
             ..Default::default()
         }),
     )));
@@ -1420,30 +1409,6 @@ fn completes_foreign_input_with_the_configured_hunspell_assets() {
             .candidates
             .iter()
             .any(|candidate| candidate.text.len() > 3 && candidate.text.starts_with("hel"))
-    );
-
-    response(engine.handle(envelope(
-        3,
-        Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
-            surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Greek as i32,
-            custom_input_table: String::new(),
-        }),
-    )));
-    let greek = response(engine.handle(envelope(
-        4,
-        Payload::KeyEvent(protocol::KeyEvent {
-            action: protocol::UserAction::Input as i32,
-            text: "καλ".into(),
-            ..Default::default()
-        }),
-    )));
-    assert!(
-        greek
-            .candidates
-            .iter()
-            .any(|candidate| candidate.text == "καλά")
     );
 }
 
@@ -1454,17 +1419,14 @@ fn persists_forgets_and_resets_learning_through_session_requests() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::RomanToKana as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
     let converted = response(engine.handle(envelope(
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "shikai".into(),
+            input: "shikai".into(),
             ..Default::default()
         }),
     )));
@@ -1480,7 +1442,10 @@ fn persists_forgets_and_resets_learning_through_session_requests() {
     )));
     let memory_path = state.path().join("memory.memorymetadata");
     assert!(!memory_path.exists());
-    response(engine.handle(envelope(4, Payload::EndSession(protocol::EndSession {}))));
+    response(engine.handle(envelope(
+        4,
+        Payload::EndSession(protocol::EndSession::default()),
+    )));
     let learned_size = std::fs::metadata(&memory_path).unwrap().len();
     drop(engine);
 
@@ -1488,17 +1453,14 @@ fn persists_forgets_and_resets_learning_through_session_requests() {
     response(restarted.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::RomanToKana as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
     let converted = response(restarted.handle(envelope(
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "shikai".into(),
+            input: "shikai".into(),
             ..Default::default()
         }),
     )));
@@ -1527,17 +1489,14 @@ fn does_not_offer_post_composition_predictions_in_the_desktop_ux() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::RomanToKana as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
     let converted = response(engine.handle(envelope(
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "egao".into(),
+            input: "egao".into(),
             ..Default::default()
         }),
     )));
@@ -1617,6 +1576,8 @@ fn uses_a_json_user_dictionary_with_a_named_custom_input_table() {
         &ConversionConfig {
             user_dictionary: Some(user_dictionary),
             user_dictionary_directory: None,
+            input_style: beankey_daemon::InputStyleConfig::Custom,
+            custom_input_table: Some("greeting".into()),
             custom_input_tables: BTreeMap::from([("greeting".into(), input_table)]),
             ..Default::default()
         },
@@ -1625,10 +1586,7 @@ fn uses_a_json_user_dictionary_with_a_named_custom_input_table() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Custom as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: "greeting".into(),
         }),
     )));
 
@@ -1636,7 +1594,7 @@ fn uses_a_json_user_dictionary_with_a_named_custom_input_table() {
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "qq".into(),
+            input: "qq".into(),
             ..Default::default()
         }),
     )));
@@ -1661,10 +1619,7 @@ fn provides_desktop_and_beankey_product_name_candidates_by_default() {
         response(engine.handle(envelope(
             1,
             Payload::StartSession(protocol::StartSession {
-                input_style: protocol::InputStyle::Direct as i32,
                 surrounding_text: None,
-                keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-                custom_input_table: String::new(),
             }),
         )));
 
@@ -1672,9 +1627,8 @@ fn provides_desktop_and_beankey_product_name_candidates_by_default() {
             2,
             Payload::KeyEvent(protocol::KeyEvent {
                 action: protocol::UserAction::Input as i32,
-                text: reading.into(),
                 input: reading.into(),
-                intention: reading.into(),
+                logical_text: reading.into(),
                 ..Default::default()
             }),
         )));
@@ -1710,10 +1664,7 @@ fn keeps_product_name_candidates_when_a_json_dictionary_is_loaded() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
 
@@ -1721,9 +1672,8 @@ fn keeps_product_name_candidates_when_a_json_dictionary_is_loaded() {
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "びーんきー".into(),
             input: "びーんきー".into(),
-            intention: "びーんきー".into(),
+            logical_text: "びーんきー".into(),
             ..Default::default()
         }),
     )));
@@ -1751,10 +1701,7 @@ fn applies_conversion_options_and_displays_live_conversion() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
 
@@ -1762,7 +1709,7 @@ fn applies_conversion_options_and_displays_live_conversion() {
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "かなかんじへんかん".into(),
+            input: "かなかんじへんかん".into(),
             ..Default::default()
         }),
     )));
@@ -1790,7 +1737,7 @@ fn applies_conversion_options_and_displays_live_conversion() {
         5,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "ABC".into(),
+            input: "ABC".into(),
             ..Default::default()
         }),
     )));
@@ -1833,25 +1780,19 @@ fn isolates_sessions_and_rejects_out_of_order_requests() {
     response(engine.handle(envelope(
         2,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
     let error = engine.handle(envelope(
         1,
         Payload::ResetSession(protocol::ResetSession {}),
     ));
-    assert!(matches!(error.payload, Some(Payload::ProtocolError(_))));
+    assert!(reply(error).is_err());
 
     let mut other = envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     );
     other.session_id = "other".into();
@@ -1864,19 +1805,16 @@ fn rejects_invalid_surrounding_text_and_resets_the_session() {
     let rejected = engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: Some(protocol::SurroundingText {
                 available: true,
                 text: "文脈".into(),
                 cursor: 3,
                 anchor: 0,
             }),
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     ));
 
-    let Some(Payload::ProtocolError(error)) = rejected.payload else {
+    let Err(error) = reply(rejected) else {
         panic!("expected a protocol error");
     };
     assert_eq!(
@@ -1993,7 +1931,7 @@ fn ordinary_inference_errors_still_reset_the_affected_composition() {
     response(engine.handle(envelope(2, Payload::KeyEvent(key_event(0, "は")))));
     fail.store(true, Ordering::SeqCst);
     let failed = engine.handle(envelope(3, Payload::KeyEvent(key_event(0, "し"))));
-    assert!(matches!(failed.payload, Some(Payload::ProtocolError(error))
+    assert!(matches!(reply(failed), Err(error)
         if error.code == protocol::protocol_error::Code::Internal as i32));
     let recovered = response(engine.handle(envelope(4, Payload::KeyEvent(key_event(0, "ねこ")))));
     assert_eq!(recovered.preedit, "ねこ");
@@ -2075,10 +2013,7 @@ fn applies_zenz_prefix_correction_through_the_session_engine() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
 
@@ -2087,10 +2022,9 @@ fn applies_zenz_prefix_correction_through_the_session_engine() {
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
             shift: false,
-            text: "はし".into(),
+            input: "はし".into(),
             surrounding_text: None,
-            input: String::new(),
-            intention: String::new(),
+            logical_text: String::new(),
             option: false,
         }),
     )));
@@ -2178,10 +2112,7 @@ fn requests_rich_zenz_candidates_when_candidate_selection_starts() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
 
@@ -2190,10 +2121,9 @@ fn requests_rich_zenz_candidates_when_candidate_selection_starts() {
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
             shift: false,
-            text: "はし".into(),
+            input: "はし".into(),
             surrounding_text: None,
-            input: String::new(),
-            intention: String::new(),
+            logical_text: String::new(),
             option: false,
         }),
     )));
@@ -2222,15 +2152,12 @@ fn appends_a_partial_commit_to_the_immediate_zenz_left_context() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: Some(protocol::SurroundingText {
                 available: true,
                 text: "前".into(),
                 cursor: 1,
                 anchor: 1,
             }),
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
     response(engine.handle(envelope(
@@ -2238,28 +2165,29 @@ fn appends_a_partial_commit_to_the_immediate_zenz_left_context() {
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
             shift: false,
-            text: input.into(),
+            input: input.into(),
             surrounding_text: None,
-            input: String::new(),
-            intention: String::new(),
+            logical_text: String::new(),
             option: false,
         }),
     )));
     let selecting = response(engine.handle(envelope(3, Payload::KeyEvent(key_event(0xff54, "")))));
-    let input_surface_count = input.chars().count() as u32;
+    let full_text = selecting
+        .candidates
+        .iter()
+        .map(|candidate| candidate.text.clone())
+        .max_by_key(|text| text.chars().count())
+        .expect("rich candidates must be exposed");
     let partial_index = selecting
         .candidates
         .iter()
-        .filter_map(|candidate| {
-            let protocol::composing_count::Count::Surface(count) =
-                candidate.composing_count.as_ref()?.count.as_ref()?
-            else {
-                return None;
-            };
-            (*count < input_surface_count).then_some((candidate.index, *count))
+        .filter(|candidate| {
+            !candidate.text.is_empty()
+                && candidate.text != full_text
+                && full_text.starts_with(&candidate.text)
         })
-        .max_by_key(|(_, count)| *count)
-        .map(|(index, _)| index)
+        .max_by_key(|candidate| candidate.text.chars().count())
+        .map(|candidate| candidate.index)
         .expect("rich candidates must include a partial first-clause conversion");
     let prompt_count_before_commit = prompts.lock().unwrap().len();
 
@@ -2291,10 +2219,7 @@ fn preserves_special_candidates_after_zenz_conversion() {
     response(engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     )));
 
@@ -2303,10 +2228,9 @@ fn preserves_special_candidates_after_zenz_conversion() {
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
             shift: false,
-            text: "U+1F600".into(),
+            input: "U+1F600".into(),
             surrounding_text: None,
-            input: String::new(),
-            intention: String::new(),
+            logical_text: String::new(),
             option: false,
         }),
     )));

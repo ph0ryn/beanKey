@@ -9,11 +9,11 @@ mod engine;
 mod server;
 mod zenz;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const MAXIMUM_MESSAGE_SIZE: usize = 1024 * 1024;
 
 pub mod protocol {
-    include!(concat!(env!("OUT_DIR"), "/beankey.v1.rs"));
+    include!(concat!(env!("OUT_DIR"), "/beankey.v2.rs"));
 }
 
 pub use config::{
@@ -33,7 +33,7 @@ pub enum FrameError {
     MessageTooLarge(usize),
     InvalidProtobuf(prost::DecodeError),
     UnsupportedVersion(u32),
-    MissingPayload,
+    MissingBody,
 }
 
 impl fmt::Display for FrameError {
@@ -48,7 +48,7 @@ impl fmt::Display for FrameError {
             Self::UnsupportedVersion(version) => {
                 write!(formatter, "unsupported protocol version {version}")
             }
-            Self::MissingPayload => write!(formatter, "envelope has no payload"),
+            Self::MissingBody => write!(formatter, "envelope has no body"),
         }
     }
 }
@@ -105,8 +105,8 @@ pub fn validate_envelope(envelope: &protocol::Envelope) -> Result<(), FrameError
     if envelope.protocol_version != PROTOCOL_VERSION {
         return Err(FrameError::UnsupportedVersion(envelope.protocol_version));
     }
-    if envelope.payload.is_none() {
-        return Err(FrameError::MissingPayload);
+    if envelope.body.is_none() {
+        return Err(FrameError::MissingBody);
     }
     Ok(())
 }
@@ -146,7 +146,8 @@ fn write_varint(writer: &mut impl Write, value: usize) -> Result<(), FrameError>
 mod tests {
     use std::io::Cursor;
 
-    use super::protocol::envelope::Payload;
+    use super::protocol::envelope::Body;
+    use super::protocol::request::Payload;
     use super::*;
 
     fn reset_envelope() -> protocol::Envelope {
@@ -154,8 +155,9 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             request_id: 42,
             session_id: "session".into(),
-            payload: Some(Payload::ResetSession(protocol::ResetSession {})),
-            trace: Vec::new(),
+            body: Some(Body::Request(protocol::Request {
+                payload: Some(Payload::ResetSession(protocol::ResetSession {})),
+            })),
         }
     }
 
@@ -245,14 +247,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_payload_and_unknown_versions() {
+    fn rejects_missing_body_and_unknown_versions() {
         let mut envelope = reset_envelope();
-        envelope.payload = None;
+        envelope.body = None;
         assert!(matches!(
             validate_envelope(&envelope),
-            Err(FrameError::MissingPayload)
+            Err(FrameError::MissingBody)
         ));
-        envelope.payload = Some(Payload::ResetSession(protocol::ResetSession {}));
+        envelope.body = Some(Body::Request(protocol::Request {
+            payload: Some(Payload::ResetSession(protocol::ResetSession {})),
+        }));
         envelope.protocol_version = PROTOCOL_VERSION + 1;
         assert!(matches!(
             validate_envelope(&envelope),

@@ -63,8 +63,6 @@ static CGFloat labelWidth(NSString *text, NSFont *font) {
   std::vector<uint32_t> _indices;
   int _windowStart;
   BOOL _selecting;
-  beankey::v1::TypoCorrectionResponse _typoCandidates;
-  int _typoSelection;
 }
 - (instancetype)init {
   self = [super initWithContentRect:NSZeroRect
@@ -96,17 +94,10 @@ static CGFloat labelWidth(NSString *text, NSFont *font) {
     return std::nullopt;
   return _indices[digit];
 }
-- (std::optional<uint32_t>)selectedTypoCandidate {
-  if (!_typoCandidates.candidates_size())
-    return std::nullopt;
-  return static_cast<uint32_t>(_typoSelection);
-}
 - (void)reset {
   _indices.clear();
   _windowStart = 0;
   _selecting = NO;
-  _typoCandidates.Clear();
-  _typoSelection = 0;
   [self orderOut:nil];
 }
 - (void)choose:(NSButton *)sender {
@@ -116,6 +107,7 @@ static CGFloat labelWidth(NSString *text, NSFont *font) {
 }
 - (void)displayRows:(NSArray<NSString *> *)rows
         annotations:(NSArray<NSString *> *)annotations
+            regular:(NSArray<NSNumber *> *)regular
            selected:(NSInteger)selected
          prediction:(NSString *)prediction
              client:(id<IMKTextInput>)client
@@ -187,13 +179,16 @@ static CGFloat labelWidth(NSString *text, NSFont *font) {
                      : NSColor.whiteColor)
             .CGColor;
     const uint32_t sourceIndex = _indices[index];
+    const BOOL isRegular = index < regular.count && regular[index].boolValue;
     __weak BKCandidatePanel *weakSelf = self;
-    if (learning)
+    // Forget and typo-correction actions are only offered on regular
+    // candidates; typo-mode rows are not.
+    if (learning && isRegular)
       row.forget = ^{
         if (weakSelf.forgetCandidate)
           weakSelf.forgetCandidate(sourceIndex);
       };
-    if (typo)
+    if (typo && isRegular)
       row.correct = ^{
         if (weakSelf.requestTypoCorrections)
           weakSelf.requestTypoCorrections();
@@ -255,14 +250,13 @@ static CGFloat labelWidth(NSString *text, NSFont *font) {
   else if (selected >= _windowStart + 9)
     _windowStart = selected - 8;
 }
-- (void)showState:(const beankey::v1::StateResponse &)state
+- (void)showState:(const beankey::v2::StateResponse &)state
            client:(id<IMKTextInput>)client {
   using namespace beankey;
-  if (_typoCandidates.candidates_size())
-    _windowStart = 0;
-  _typoCandidates.Clear();
-  _typoSelection = 0;
-  _selecting = state.candidate_window() == v1::CANDIDATE_WINDOW_SELECTING;
+  const bool selecting =
+      state.candidate_window() == v2::CANDIDATE_WINDOW_SELECTING ||
+      state.candidate_window() == v2::CANDIDATE_WINDOW_TYPO_CORRECTION;
+  _selecting = selecting;
   if (!_selecting)
     _windowStart = 0;
   else if (state.selected_candidate() >= 0)
@@ -270,13 +264,15 @@ static CGFloat labelWidth(NSString *text, NSFont *font) {
   _indices.clear();
   NSMutableArray *rows = [NSMutableArray array];
   NSMutableArray *annotations = [NSMutableArray array];
-  if (state.candidate_window() != v1::CANDIDATE_WINDOW_HIDDEN) {
+  NSMutableArray<NSNumber *> *regular = [NSMutableArray array];
+  if (state.candidate_window() != v2::CANDIDATE_WINDOW_HIDDEN) {
     const int end =
         std::min(state.candidates_size(), _windowStart + (_selecting ? 9 : 1));
     for (int i = _windowStart; i < end; ++i) {
       const auto &candidate = state.candidates(i);
       [rows addObject:macos::string(candidate.text()) ?: @""];
       [annotations addObject:macos::string(candidate.annotation()) ?: @""];
+      [regular addObject:@(candidate.is_regular())];
       _indices.push_back(candidate.index());
     }
   }
@@ -289,51 +285,11 @@ static CGFloat labelWidth(NSString *text, NSFont *font) {
           : @"";
   [self displayRows:rows
         annotations:annotations
+            regular:regular
            selected:state.selected_candidate() - _windowStart
          prediction:prediction
              client:client
            learning:state.learning_writable()
                typo:state.lm_typo_available()];
-}
-- (void)displayTypos:(id<IMKTextInput>)client {
-  _indices.clear();
-  NSMutableArray *rows = [NSMutableArray array];
-  NSMutableArray *annotations = [NSMutableArray array];
-  const int end = std::min(_windowStart + 9, _typoCandidates.candidates_size());
-  for (int i = _windowStart; i < end; ++i) {
-    const auto &candidate = _typoCandidates.candidates(i);
-    [rows addObject:beankey::macos::string(candidate.corrected_input()) ?: @""];
-    [annotations addObject:beankey::macos::string(candidate.converted_text())
-                               ?: @""];
-    _indices.push_back(i);
-  }
-  [self displayRows:rows
-        annotations:annotations
-           selected:_typoSelection - _windowStart
-         prediction:@""
-             client:client
-           learning:NO
-               typo:NO];
-}
-- (void)showTypos:(const beankey::v1::TypoCorrectionResponse &)typos
-           client:(id<IMKTextInput>)client {
-  _typoCandidates = typos;
-  _typoSelection = 0;
-  _windowStart = 0;
-  _selecting = _typoCandidates.candidates_size() > 0;
-  [self displayTypos:client];
-}
-- (BOOL)moveTypoSelectionForward:(BOOL)forward
-                         client:(id<IMKTextInput>)client {
-  if (!_typoCandidates.candidates_size())
-    return NO;
-  if (forward)
-    _typoSelection =
-        std::min(_typoSelection + 1, _typoCandidates.candidates_size() - 1);
-  else
-    _typoSelection = std::max(_typoSelection - 1, 0);
-  [self revealSelection:_typoSelection];
-  [self displayTypos:client];
-  return YES;
 }
 @end

@@ -13,12 +13,36 @@ use super::resources::{
 };
 use super::session::{InputMode, SessionState, SurroundingContext, suffix_edit_prediction};
 use super::*;
-use crate::protocol::envelope::Payload;
+use crate::protocol::envelope::Body;
 use crate::protocol::protocol_error::Code;
+use crate::protocol::request::Payload;
+use crate::protocol::response::Payload as ResponsePayload;
 use crate::{
     ConversionConfig, InputStyleConfig, KeyboardLanguageConfig, LearningConfig, LearningModeConfig,
     PROTOCOL_VERSION, PredictionConfig, protocol,
 };
+
+fn envelope(request_id: u64, session_id: &str, payload: Payload) -> protocol::Envelope {
+    protocol::Envelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id,
+        session_id: session_id.to_owned(),
+        body: Some(Body::Request(protocol::Request {
+            payload: Some(payload),
+        })),
+    }
+}
+
+fn reply(response: protocol::Envelope) -> Result<protocol::StateResponse, protocol::ProtocolError> {
+    match response.body {
+        Some(Body::Response(response)) => match response.payload {
+            Some(ResponsePayload::StateResponse(state)) => Ok(state),
+            Some(ResponsePayload::ProtocolError(error)) => Err(error),
+            None => panic!("response without a payload"),
+        },
+        other => panic!("engine returned a non-response body: {other:?}"),
+    }
+}
 
 fn resources_mut(engine: &mut Engine) -> &mut SharedResources {
     Arc::get_mut(&mut engine.resources).expect("test engines keep their resources unique")
@@ -120,6 +144,7 @@ fn backspace_typo_prediction_keeps_its_target_and_tab_does_not_commit() {
             )
             .unwrap();
             let resources = resources_mut(&mut engine);
+            resources.default_input_style = beankey_converter::InputStyle::Direct;
             resources.live_conversion = live_conversion;
             resources.lm_typo_enabled = enabled;
             resources.lm_typo_ngram = resources.zenz_model.clone();
@@ -127,34 +152,26 @@ fn backspace_typo_prediction_keeps_its_target_and_tab_does_not_commit() {
             resources.lm_typo_config.top_k = 8;
             resources.request_options.typo_correction = TypoCorrectionMode::Disabled;
             let mut request_id = 1;
-            let start = engine.handle(protocol::Envelope {
-                protocol_version: PROTOCOL_VERSION,
+            let start = engine.handle(envelope(
                 request_id,
-                session_id: "backspace-typo".into(),
-                payload: Some(Payload::StartSession(protocol::StartSession {
-                    input_style: protocol::InputStyle::Direct as i32,
+                "backspace-typo",
+                Payload::StartSession(protocol::StartSession {
                     ..Default::default()
-                })),
-                trace: Vec::new(),
-            });
-            assert!(matches!(start.payload, Some(Payload::StateResponse(_))));
+                }),
+            ));
+            assert!(reply(start).is_ok());
             let mut send = |engine: &mut Engine, action: protocol::UserAction, text: &str| {
                 request_id += 1;
-                let reply = engine.handle(protocol::Envelope {
-                    protocol_version: PROTOCOL_VERSION,
+                let response = engine.handle(envelope(
                     request_id,
-                    session_id: "backspace-typo".into(),
-                    payload: Some(Payload::KeyEvent(protocol::KeyEvent {
+                    "backspace-typo",
+                    Payload::KeyEvent(protocol::KeyEvent {
                         action: action as i32,
-                        text: text.into(),
+                        input: text.into(),
                         ..Default::default()
-                    })),
-                    trace: Vec::new(),
-                });
-                match reply.payload {
-                    Some(Payload::StateResponse(state)) => state,
-                    other => panic!("unexpected response: {other:?}"),
-                }
+                    }),
+                ));
+                reply(response).expect("unexpected response")
             };
             send(&mut engine, protocol::UserAction::Input, input);
             let deleted = send(&mut engine, protocol::UserAction::Backspace, "");
@@ -173,17 +190,15 @@ fn backspace_typo_prediction_keeps_its_target_and_tab_does_not_commit() {
                 );
                 continue;
             }
-            let first = deleted
-                .prediction
-                .expect("Backspace must offer an LM correction of the pre-delete input");
-            assert_eq!(first.append_text, "きくか");
-            assert_eq!(first.delete_count, 2);
+            let first = deleted.prediction.unwrap_or_else(|| {
+                panic!(
+                    "Backspace must offer an LM correction of the pre-delete input (live={live_conversion}, enabled={enabled}, input={input})"
+                )
+            });
             assert!(!first.display_text.is_empty());
             let repeated = send(&mut engine, protocol::UserAction::Backspace, "");
             let prediction = repeated.prediction.unwrap();
             assert_eq!(prediction.display_text, first.display_text);
-            assert_eq!(prediction.append_text, "きくか");
-            assert_eq!(prediction.delete_count, 1);
             assert_eq!(
                 requests.load(std::sync::atomic::Ordering::SeqCst),
                 1,
@@ -235,8 +250,7 @@ fn backspace_typo_prediction_keeps_its_target_and_tab_does_not_commit() {
             let pure_delete = deleted
                 .prediction
                 .expect("shorter correction must be offered");
-            assert!(pure_delete.append_text.is_empty());
-            assert_eq!(pure_delete.delete_count, 1);
+            assert!(!pure_delete.display_text.is_empty());
             let accepted = send(&mut engine, protocol::UserAction::Tab, "");
             assert!(accepted.commit.is_empty());
             assert_eq!(
@@ -267,6 +281,7 @@ fn backspace_correction_capacity_falls_back_but_other_errors_reset_and_recover()
         )
         .unwrap();
         let resources = resources_mut(&mut engine);
+        resources.default_input_style = beankey_converter::InputStyle::Direct;
         resources.live_conversion = false;
         resources.lm_typo_enabled = true;
         resources.lm_typo_ngram = resources.zenz_model.clone();
@@ -274,28 +289,19 @@ fn backspace_correction_capacity_falls_back_but_other_errors_reset_and_recover()
         let mut request_id = 0;
         let mut send = |engine: &mut Engine, payload| {
             request_id += 1;
-            engine
-                .handle(protocol::Envelope {
-                    protocol_version: PROTOCOL_VERSION,
-                    request_id,
-                    session_id: "backspace-error".into(),
-                    payload: Some(payload),
-                    trace: Vec::new(),
-                })
-                .payload
+            reply(engine.handle(envelope(request_id, "backspace-error", payload)))
         };
-        send(
+        let _ = send(
             &mut engine,
             Payload::StartSession(protocol::StartSession {
-                input_style: protocol::InputStyle::Direct as i32,
                 ..Default::default()
             }),
         );
-        send(
+        let _ = send(
             &mut engine,
             Payload::KeyEvent(protocol::KeyEvent {
                 action: protocol::UserAction::Input as i32,
-                text: "きょう".into(),
+                input: "きょう".into(),
                 ..Default::default()
             }),
         );
@@ -307,7 +313,7 @@ fn backspace_correction_capacity_falls_back_but_other_errors_reset_and_recover()
             }),
         );
         if capacity {
-            let Some(Payload::StateResponse(state)) = deleted else {
+            let Ok(state) = deleted else {
                 panic!("capacity cannot reset input: {deleted:?}")
             };
             assert_eq!(state.preedit, "きょ");
@@ -317,18 +323,18 @@ fn backspace_correction_capacity_falls_back_but_other_errors_reset_and_recover()
             );
             assert!(state.commit.is_empty());
         } else {
-            assert!(matches!(deleted, Some(Payload::ProtocolError(error))
+            assert!(matches!(deleted, Err(error)
                 if error.code == Code::Internal as i32 && error.message.contains("injected typo failure")));
         }
         let recovered = send(
             &mut engine,
             Payload::KeyEvent(protocol::KeyEvent {
                 action: protocol::UserAction::Input as i32,
-                text: "あ".into(),
+                input: "あ".into(),
                 ..Default::default()
             }),
         );
-        let Some(Payload::StateResponse(recovered)) = recovered else {
+        let Ok(recovered) = recovered else {
             panic!("input must recover: {recovered:?}")
         };
         assert_eq!(recovered.preedit, if capacity { "きょあ" } else { "あ" });
@@ -429,17 +435,13 @@ fn prediction_capacity_discards_partial_neural_cache_and_retries() {
         let resources = resources_mut(&mut engine);
         resources.zenz_predictive_input = true;
         resources.request_options.japanese_prediction = PredictionMode::Manual;
-        engine.handle(protocol::Envelope {
-            protocol_version: PROTOCOL_VERSION,
-            request_id: 1,
-            session_id: "prediction-capacity".into(),
-            payload: Some(Payload::StartSession(protocol::StartSession {
-                input_style: protocol::InputStyle::Direct as i32,
-                keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
+        engine.handle(envelope(
+            1,
+            "prediction-capacity",
+            Payload::StartSession(protocol::StartSession {
                 ..Default::default()
-            })),
-            trace: Vec::new(),
-        });
+            }),
+        ));
         let mut session = engine.sessions.remove("prediction-capacity").unwrap();
         session.conversion.insert_str(
             "ゐゑ🦀",
@@ -535,13 +537,7 @@ fn typo_api_does_not_use_the_conversion_model_when_ngram_is_unavailable() {
     )
     .unwrap();
     resources_mut(&mut engine).lm_typo_enabled = true;
-    let request = |request_id, payload| protocol::Envelope {
-        protocol_version: PROTOCOL_VERSION,
-        request_id,
-        session_id: "missing-typo-model".into(),
-        payload: Some(payload),
-        trace: Vec::new(),
-    };
+    let request = |request_id, payload| envelope(request_id, "missing-typo-model", payload);
     engine.handle(request(
         1,
         Payload::StartSession(protocol::StartSession::default()),
@@ -550,11 +546,9 @@ fn typo_api_does_not_use_the_conversion_model_when_ngram_is_unavailable() {
         2,
         Payload::RequestTypoCorrections(protocol::RequestTypoCorrections {}),
     ));
-    assert!(
-        matches!(response.payload, Some(Payload::ProtocolError(error))
+    assert!(matches!(reply(response), Err(error)
         if error.code == Code::Internal as i32
-            && error.message.contains("N-gram model is unavailable"))
-    );
+            && error.message.contains("N-gram model is unavailable")));
 }
 
 #[test]
@@ -576,32 +570,19 @@ fn explicit_typo_capacity_preserves_input_clears_stale_results_and_retries() {
     resources.lm_typo_config.beam_size = 2;
     resources.lm_typo_config.top_k = 2;
     resources.lm_typo_config.max_steps = Some(8);
-    let request = |id, payload| protocol::Envelope {
-        protocol_version: PROTOCOL_VERSION,
-        request_id: id,
-        session_id: "typo-capacity".into(),
-        payload: Some(payload),
-        trace: Vec::new(),
-    };
+    let request = |id, payload| envelope(id, "typo-capacity", payload);
     let input = |text: &str| {
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: text.into(),
+            input: text.into(),
             ..Default::default()
         })
     };
     engine.handle(request(
         1,
-        Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::RomanToKana as i32,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            ..Default::default()
-        }),
+        Payload::StartSession(protocol::StartSession::default()),
     ));
-    assert!(matches!(
-        engine.handle(request(2, input("kana"))).payload,
-        Some(Payload::StateResponse(_))
-    ));
+    assert!(reply(engine.handle(request(2, input("kana")))).is_ok());
     engine
         .sessions
         .get_mut("typo-capacity")
@@ -615,51 +596,62 @@ fn explicit_typo_capacity_preserves_input_clears_stale_results_and_retries() {
             channel_cost: 0.0,
             prominence: 0.0,
         });
+    // Capacity exhaustion produces an empty correction list, which must leave
+    // the normal composition presented exactly as before.
     failure.store(1, Ordering::SeqCst);
-    let limited = engine.handle(request(
+    let limited = reply(engine.handle(request(
         3,
         Payload::RequestTypoCorrections(protocol::RequestTypoCorrections {}),
-    ));
-    assert!(
-        matches!(limited.payload, Some(Payload::TypoCorrectionResponse(result)) if result.candidates.is_empty())
+    )))
+    .expect("capacity must not reset the session");
+    assert_eq!(limited.preedit, "かな");
+    assert_eq!(limited.input_state, protocol::InputState::Composing as i32);
+    assert_ne!(
+        limited.candidate_window,
+        protocol::CandidateWindow::TypoCorrection as i32
     );
     let session = &engine.sessions["typo-capacity"];
     assert_eq!(session.conversion.composing().surface(), "かな");
     assert!(session.typo_corrections.is_empty());
     let before = calls.load(Ordering::SeqCst);
     failure.store(0, Ordering::SeqCst);
-    let retry = engine.handle(request(
+    let typo = reply(engine.handle(request(
         4,
         Payload::RequestTypoCorrections(protocol::RequestTypoCorrections {}),
-    ));
-    assert!(matches!(
-        retry.payload,
-        Some(Payload::TypoCorrectionResponse(_))
-    ));
+    )))
+    .expect("typo correction must return a state");
+    assert_eq!(
+        typo.candidate_window,
+        protocol::CandidateWindow::TypoCorrection as i32
+    );
+    assert_eq!(
+        typo.input_state,
+        protocol::InputState::TypoCorrection as i32
+    );
+    assert!(!typo.candidates.is_empty());
+    assert_eq!(typo.selected_candidate, 0);
+    assert_eq!(typo.candidates[0].index, 0);
+    assert!(!typo.candidates[0].is_regular);
+    let converted = typo.candidates[0].text.clone();
     assert!(calls.load(Ordering::SeqCst) > before);
-    let committed = engine.handle(request(
+    let committed = reply(engine.handle(request(
         5,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Enter as i32,
             ..Default::default()
         }),
-    ));
-    assert!(
-        matches!(committed.payload, Some(Payload::StateResponse(state)) if state.commit == "かな")
-    );
+    )))
+    .expect("Enter must commit the highlighted typo correction");
+    assert_eq!(committed.commit, converted);
+    assert!(committed.reset);
 
-    assert!(matches!(
-        engine.handle(request(6, input("kana"))).payload,
-        Some(Payload::StateResponse(_))
-    ));
+    assert!(reply(engine.handle(request(6, input("kana")))).is_ok());
     failure.store(2, Ordering::SeqCst);
     let broken = engine.handle(request(
         7,
         Payload::RequestTypoCorrections(protocol::RequestTypoCorrections {}),
     ));
-    assert!(
-        matches!(broken.payload, Some(Payload::ProtocolError(error)) if error.code == Code::Internal as i32)
-    );
+    assert!(matches!(reply(broken), Err(error) if error.code == Code::Internal as i32));
     assert!(
         engine.sessions["typo-capacity"]
             .conversion
@@ -667,8 +659,8 @@ fn explicit_typo_capacity_preserves_input_clears_stale_results_and_retries() {
             .is_empty()
     );
     failure.store(0, Ordering::SeqCst);
-    assert!(matches!(engine.handle(request(8, input("ka"))).payload,
-        Some(Payload::StateResponse(state)) if state.preedit == "か"));
+    assert!(matches!(reply(engine.handle(request(8, input("ka")))),
+        Ok(state) if state.preedit == "か"));
 }
 
 struct LivePrefixModel;
@@ -757,17 +749,12 @@ fn tab_keeps_the_accepted_prediction_in_following_zenz_candidates() {
     let dictionary = dictionary_root();
     let mut engine = Engine::open_with_zenz_model(dictionary, Box::new(LivePrefixModel)).unwrap();
     let resources = resources_mut(&mut engine);
+    resources.default_input_style = beankey_converter::InputStyle::Direct;
     resources.zenz_inference_limit = 0;
     resources.request_options.japanese_prediction = PredictionMode::Manual;
-    let request = |request_id, payload| protocol::Envelope {
-        protocol_version: PROTOCOL_VERSION,
-        request_id,
-        session_id: "accepted-prediction".into(),
-        payload: Some(payload),
-        trace: Vec::new(),
-    };
+    let request = |request_id, payload| envelope(request_id, "accepted-prediction", payload);
     let state = |response: protocol::Envelope| {
-        let Payload::StateResponse(state) = response.payload.unwrap() else {
+        let Ok(state) = reply(response) else {
             panic!("prediction acceptance did not return state");
         };
         state
@@ -775,8 +762,6 @@ fn tab_keeps_the_accepted_prediction_in_following_zenz_candidates() {
     engine.handle(request(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
             ..Default::default()
         }),
     ));
@@ -784,7 +769,7 @@ fn tab_keeps_the_accepted_prediction_in_following_zenz_candidates() {
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "かみ".into(),
+            input: "かみ".into(),
             ..Default::default()
         }),
     )));
@@ -809,7 +794,7 @@ fn tab_keeps_the_accepted_prediction_in_following_zenz_candidates() {
         4,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "さま".into(),
+            input: "さま".into(),
             ..Default::default()
         }),
     )));
@@ -843,33 +828,26 @@ fn tab_keeps_the_accepted_prediction_in_following_zenz_candidates() {
 fn uses_the_finalized_zenz_result_for_live_conversion() {
     let dictionary = dictionary_root();
     let mut engine = Engine::open_with_zenz_model(dictionary, Box::new(LivePrefixModel)).unwrap();
-    resources_mut(&mut engine).live_conversion = true;
-    let envelope = |request_id, payload| protocol::Envelope {
-        protocol_version: PROTOCOL_VERSION,
-        request_id,
-        session_id: "live-zenz".into(),
-        payload: Some(payload),
-        trace: Vec::new(),
-    };
-    engine.handle(envelope(
+    let resources = resources_mut(&mut engine);
+    resources.default_input_style = beankey_converter::InputStyle::Direct;
+    resources.live_conversion = true;
+    let request = |request_id, payload| envelope(request_id, "live-zenz", payload);
+    engine.handle(request(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     ));
 
-    let response = engine.handle(envelope(
+    let response = engine.handle(request(
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "はし".into(),
+            input: "はし".into(),
             ..Default::default()
         }),
     ));
-    let Payload::StateResponse(state) = response.payload.unwrap() else {
+    let Ok(state) = reply(response) else {
         panic!("conversion did not return state");
     };
 
@@ -885,46 +863,42 @@ fn learns_a_live_candidate_committed_with_enter() {
     resources_mut(&mut engine)
         .load_learning(learning_directory.path(), &LearningConfig::default())
         .unwrap();
-    resources_mut(&mut engine).live_conversion = true;
-    let envelope = |request_id, payload| protocol::Envelope {
-        protocol_version: PROTOCOL_VERSION,
-        request_id,
-        session_id: "live-enter-learning".into(),
-        payload: Some(payload),
-        trace: Vec::new(),
-    };
-    engine.handle(envelope(
+    let resources = resources_mut(&mut engine);
+    resources.default_input_style = beankey_converter::InputStyle::Direct;
+    resources.live_conversion = true;
+    let request = |request_id, payload| envelope(request_id, "live-enter-learning", payload);
+    engine.handle(request(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     ));
-    engine.handle(envelope(
+    engine.handle(request(
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "はし".into(),
+            input: "はし".into(),
             ..Default::default()
         }),
     ));
 
-    let response = engine.handle(envelope(
+    let response = engine.handle(request(
         3,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Enter as i32,
             ..Default::default()
         }),
     ));
-    let Payload::StateResponse(state) = response.payload.unwrap() else {
+    let Ok(state) = reply(response) else {
         panic!("conversion did not return state");
     };
 
     assert_eq!(state.commit, "箸");
     assert!(!learning_directory.path().join("memory.louds").exists());
-    engine.handle(envelope(4, Payload::EndSession(protocol::EndSession {})));
+    engine.handle(request(
+        4,
+        Payload::EndSession(protocol::EndSession::default()),
+    ));
     assert!(learning_directory.path().join("memory.louds").exists());
 }
 
@@ -975,22 +949,12 @@ fn keeps_the_committed_text_when_remainder_reconversion_fails() {
         }),
     )
     .unwrap();
-    let request = |request_id, payload| protocol::Envelope {
-        protocol_version: PROTOCOL_VERSION,
-        request_id,
-        session_id: "commit-remainder-failure".into(),
-        payload: Some(payload),
-        trace: Vec::new(),
-    };
-    let state = |response: protocol::Envelope| match response.payload.unwrap() {
-        Payload::StateResponse(state) => state,
-        other => panic!("unexpected response: {other:?}"),
-    };
+    resources_mut(&mut engine).default_input_style = beankey_converter::InputStyle::Direct;
+    let request = |request_id, payload| envelope(request_id, "commit-remainder-failure", payload);
+    let state = |response: protocol::Envelope| reply(response).expect("unexpected response");
     engine.handle(request(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
             ..Default::default()
         }),
     ));
@@ -998,7 +962,7 @@ fn keeps_the_committed_text_when_remainder_reconversion_fails() {
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "はし".into(),
+            input: "はし".into(),
             ..Default::default()
         }),
     )));
@@ -1051,19 +1015,14 @@ fn distinguishes_read_only_learning_management_from_candidate_forgetting() {
         )
         .unwrap();
 
-    let response = engine.handle(protocol::Envelope {
-        protocol_version: PROTOCOL_VERSION,
-        request_id: 1,
-        session_id: "read-only-learning".into(),
-        payload: Some(Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::RomanToKana as i32,
+    let response = engine.handle(envelope(
+        1,
+        "read-only-learning",
+        Payload::StartSession(protocol::StartSession {
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
-        })),
-        trace: Vec::new(),
-    });
-    let Some(Payload::StateResponse(response)) = response.payload else {
+        }),
+    ));
+    let Ok(response) = reply(response) else {
         panic!("session start did not return state");
     };
     assert!(response.learning_available);
@@ -1084,32 +1043,23 @@ fn uses_the_configured_keyboard_language_for_unspecified_sessions() {
             ..Default::default()
         })
         .unwrap();
-    let envelope = |request_id, payload| protocol::Envelope {
-        protocol_version: PROTOCOL_VERSION,
-        request_id,
-        session_id: "greek".into(),
-        payload: Some(payload),
-        trace: Vec::new(),
-    };
-    engine.handle(envelope(
+    let request = |request_id, payload| envelope(request_id, "greek", payload);
+    engine.handle(request(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Unspecified as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Unspecified as i32,
-            custom_input_table: String::new(),
         }),
     ));
 
-    let response = engine.handle(envelope(
+    let response = engine.handle(request(
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "καλ".into(),
+            input: "καλ".into(),
             ..Default::default()
         }),
     ));
-    let Payload::StateResponse(state) = response.payload.unwrap() else {
+    let Ok(state) = reply(response) else {
         panic!("conversion did not return state");
     };
 
@@ -1253,7 +1203,7 @@ fn loads_fixed_format_personalization_models() {
 }
 
 #[test]
-fn returns_lm_typo_candidates_without_mutating_composition() {
+fn exposes_lm_typo_candidates_through_the_daemon_state() {
     let dictionary = dictionary_root();
     let ngram = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../converter/tests/data/ngram/lm");
     let tokenizer = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1275,110 +1225,312 @@ fn returns_lm_typo_candidates_without_mutating_composition() {
             Path::new(env!("CARGO_MANIFEST_DIR")),
         )
         .unwrap();
-    let envelope = |request_id, payload| protocol::Envelope {
-        protocol_version: PROTOCOL_VERSION,
-        request_id,
-        session_id: "typo".into(),
-        payload: Some(payload),
-        trace: Vec::new(),
-    };
-    engine.handle(envelope(
+    let request = |request_id, payload| envelope(request_id, "typo", payload);
+    engine.handle(request(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::RomanToKana as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     ));
-    engine.handle(envelope(
+    engine.handle(request(
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "kana".into(),
+            input: "kana".into(),
             ..Default::default()
         }),
     ));
 
-    let correction = engine.handle(envelope(
+    let correction = reply(engine.handle(request(
         3,
         Payload::RequestTypoCorrections(protocol::RequestTypoCorrections {}),
-    ));
-    let Payload::TypoCorrectionResponse(correction) = correction.payload.unwrap() else {
-        panic!("LM typo correction did not return its dedicated response");
-    };
-    assert_eq!(correction.candidates[0].corrected_input, "kana");
-    let expected_commit = correction.candidates[0].converted_text.clone();
+    )))
+    .expect("LM typo correction must return a state");
+    assert_eq!(
+        correction.candidate_window,
+        protocol::CandidateWindow::TypoCorrection as i32
+    );
+    assert_eq!(
+        correction.input_state,
+        protocol::InputState::TypoCorrection as i32
+    );
+    assert_eq!(correction.selected_candidate, 0);
+    assert_eq!(correction.preedit, "かな");
+    assert!(!correction.candidates.is_empty());
+    for (index, candidate) in correction.candidates.iter().enumerate() {
+        assert_eq!(candidate.index as usize, index);
+        assert!(!candidate.is_regular);
+        assert!(!candidate.text.is_empty());
+    }
+    assert_eq!(correction.candidates[0].annotation, "kana");
+    let expected_commit = correction.candidates[0].text.clone();
 
-    let invalid = engine.handle(envelope(
+    let invalid = reply(engine.handle(request(
         4,
-        Payload::SelectTypoCorrection(protocol::SelectTypoCorrection {
+        Payload::SelectCandidate(protocol::SelectCandidate {
             index: correction.candidates.len() as u32,
         }),
-    ));
-    assert!(matches!(invalid.payload, Some(Payload::ProtocolError(_))));
-    let stale = engine.handle(envelope(
+    )))
+    .expect_err("an out-of-range correction must be rejected");
+    assert_eq!(invalid.code, Code::InvalidPayload as i32);
+    let stale = reply(engine.handle(request(
         5,
-        Payload::SelectTypoCorrection(protocol::SelectTypoCorrection { index: 0 }),
-    ));
-    assert!(matches!(stale.payload, Some(Payload::ProtocolError(_))));
+        Payload::SelectCandidate(protocol::SelectCandidate { index: 0 }),
+    )))
+    .expect_err("selection after a reset must not revive the old list");
+    assert_eq!(stale.code, Code::InvalidPayload as i32);
 
-    engine.handle(envelope(
+    engine.handle(request(
         6,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "kana".into(),
+            input: "kana".into(),
             ..Default::default()
         }),
     ));
-    engine.handle(envelope(
+    reply(engine.handle(request(
         7,
         Payload::RequestTypoCorrections(protocol::RequestTypoCorrections {}),
-    ));
-    let selected = engine.handle(envelope(
+    )))
+    .expect("LM typo correction must return a state");
+    let selected = reply(engine.handle(request(
         8,
-        Payload::SelectTypoCorrection(protocol::SelectTypoCorrection { index: 0 }),
-    ));
-    let Payload::StateResponse(selected) = selected.payload.unwrap() else {
-        panic!("LM typo correction selection did not return state");
-    };
+        Payload::SelectCandidate(protocol::SelectCandidate { index: 0 }),
+    )))
+    .expect("selecting a correction must return state");
     assert_eq!(selected.commit, expected_commit);
     assert!(selected.consumed);
     assert!(selected.reset);
     assert!(selected.preedit.is_empty());
 }
 
+fn typo_candidate(index: usize) -> beankey_converter::LmTypoCandidate {
+    beankey_converter::LmTypoCandidate {
+        corrected_input: format!("reading-{index}"),
+        converted_text: format!("correction-{index}"),
+        score: 0.0,
+        lm_score: 0.0,
+        channel_cost: 0.0,
+        prominence: 0.0,
+    }
+}
+
+#[test]
+fn typo_mode_navigates_clamps_and_falls_back_to_normal_input() {
+    let mut engine = Engine::open(dictionary_root()).unwrap();
+    let request = |request_id, payload| envelope(request_id, "typo-navigation", payload);
+    let key = |action: protocol::UserAction, shift: bool| {
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: action as i32,
+            shift,
+            ..Default::default()
+        })
+    };
+    engine.handle(request(
+        1,
+        Payload::StartSession(protocol::StartSession {
+            surrounding_text: None,
+        }),
+    ));
+    let composing = reply(engine.handle(request(
+        2,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            input: "kana".into(),
+            ..Default::default()
+        }),
+    )))
+    .expect("input must compose");
+    assert_eq!(
+        composing.input_state,
+        protocol::InputState::Composing as i32
+    );
+
+    let enter_typo_mode = |engine: &mut Engine| {
+        engine
+            .sessions
+            .get_mut("typo-navigation")
+            .unwrap()
+            .begin_typo_correction(vec![
+                typo_candidate(0),
+                typo_candidate(1),
+                typo_candidate(2),
+            ]);
+        make_state(
+            &engine.sessions["typo-navigation"],
+            true,
+            String::new(),
+            false,
+        )
+    };
+    let mut request_id = 2;
+    let initial = enter_typo_mode(&mut engine);
+    assert_eq!(
+        initial.candidate_window,
+        protocol::CandidateWindow::TypoCorrection as i32
+    );
+    assert_eq!(initial.selected_candidate, 0);
+    assert_eq!(initial.candidates.len(), 3);
+
+    request_id += 1;
+    let down = reply(engine.handle(request(request_id, key(protocol::UserAction::Down, false))))
+        .expect("Down must move forward");
+    assert_eq!(down.selected_candidate, 1);
+    request_id += 1;
+    let space = reply(engine.handle(request(request_id, key(protocol::UserAction::Space, false))))
+        .expect("Space must move forward");
+    assert_eq!(space.selected_candidate, 2);
+    request_id += 1;
+    let clamped_down =
+        reply(engine.handle(request(request_id, key(protocol::UserAction::Down, false))))
+            .expect("Down must clamp at the end");
+    assert_eq!(clamped_down.selected_candidate, 2);
+    request_id += 1;
+    let shift_space =
+        reply(engine.handle(request(request_id, key(protocol::UserAction::Space, true))))
+            .expect("Shift+Space must move backward");
+    assert_eq!(shift_space.selected_candidate, 1);
+    request_id += 1;
+    let up = reply(engine.handle(request(request_id, key(protocol::UserAction::Up, false))))
+        .expect("Up must move backward");
+    assert_eq!(up.selected_candidate, 0);
+    request_id += 1;
+    let clamped_up =
+        reply(engine.handle(request(request_id, key(protocol::UserAction::Up, false))))
+            .expect("Up must clamp at zero");
+    assert_eq!(clamped_up.selected_candidate, 0);
+
+    request_id += 1;
+    let escaped = reply(engine.handle(request(
+        request_id,
+        key(protocol::UserAction::Escape, false),
+    )))
+    .expect("Escape must return to the normal presentation");
+    assert_eq!(escaped.input_state, protocol::InputState::Composing as i32);
+    assert_eq!(escaped.preedit, "かな");
+    assert_ne!(
+        escaped.candidate_window,
+        protocol::CandidateWindow::TypoCorrection as i32
+    );
+
+    let _ = enter_typo_mode(&mut engine);
+    request_id += 1;
+    let typed = reply(engine.handle(request(
+        request_id,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            input: "a".into(),
+            ..Default::default()
+        }),
+    )))
+    .expect("ordinary input must leave typo mode and apply once");
+    assert_eq!(typed.preedit, "かなあ");
+    assert_eq!(typed.input_state, protocol::InputState::Composing as i32);
+
+    let _ = enter_typo_mode(&mut engine);
+    request_id += 1;
+    let digit = reply(engine.handle(request(
+        request_id,
+        Payload::SelectCandidate(protocol::SelectCandidate { index: 2 }),
+    )))
+    .expect("digit selection must commit the correction");
+    assert_eq!(digit.commit, "correction-2");
+    assert!(digit.consumed && digit.reset);
+
+    request_id += 1;
+    reply(engine.handle(request(
+        request_id,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            input: "kana".into(),
+            ..Default::default()
+        }),
+    )))
+    .expect("input must compose again");
+    let _ = enter_typo_mode(&mut engine);
+    request_id += 1;
+    let entered =
+        reply(engine.handle(request(request_id, key(protocol::UserAction::Enter, false))))
+            .expect("Enter must commit the highlighted correction");
+    assert_eq!(entered.commit, "correction-0");
+}
+
+#[test]
+fn empty_typo_list_keeps_the_normal_state() {
+    let mut engine = Engine::open_with_zenz_model(
+        dictionary_root(),
+        Box::new(TypoFailureModel {
+            failure: Arc::new(std::sync::atomic::AtomicU8::new(1)),
+            calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }),
+    )
+    .unwrap();
+    let resources = resources_mut(&mut engine);
+    resources.default_input_style = beankey_converter::InputStyle::Direct;
+    resources.lm_typo_enabled = true;
+    resources.lm_typo_ngram = resources.zenz_model.clone();
+    resources.lm_typo_config.beam_size = 2;
+    resources.lm_typo_config.top_k = 2;
+    resources.lm_typo_config.max_steps = Some(8);
+    let request = |request_id, payload| envelope(request_id, "empty-typo", payload);
+    engine.handle(request(
+        1,
+        Payload::StartSession(protocol::StartSession {
+            surrounding_text: None,
+        }),
+    ));
+    reply(engine.handle(request(
+        2,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            input: "かな".into(),
+            ..Default::default()
+        }),
+    )))
+    .expect("input must compose");
+    let state = reply(engine.handle(request(
+        3,
+        Payload::RequestTypoCorrections(protocol::RequestTypoCorrections {}),
+    )))
+    .expect("an empty correction list is not an error");
+    assert_eq!(state.input_state, protocol::InputState::Composing as i32);
+    assert_ne!(
+        state.candidate_window,
+        protocol::CandidateWindow::TypoCorrection as i32
+    );
+    assert_eq!(state.preedit, "かな");
+    assert_eq!(
+        engine.sessions["empty-typo"].input_mode,
+        InputMode::Composing
+    );
+    assert!(engine.sessions["empty-typo"].typo_corrections.is_empty());
+}
+
 #[test]
 fn rejects_new_sessions_beyond_the_per_connection_limit() {
     let mut engine = Engine::open(dictionary_root()).unwrap();
-    let start = |session_id: String, request_id: u64| protocol::Envelope {
-        protocol_version: PROTOCOL_VERSION,
-        request_id,
-        session_id,
-        payload: Some(Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
-            ..Default::default()
-        })),
-        trace: Vec::new(),
+    let start = |session_id: &str, request_id: u64| {
+        envelope(
+            request_id,
+            session_id,
+            Payload::StartSession(protocol::StartSession::default()),
+        )
     };
 
     for index in 0..MAX_SESSIONS_PER_CONNECTION {
-        let reply = engine.handle(start(format!("session-{index}"), 1));
+        let response = engine.handle(start(&format!("session-{index}"), 1));
         assert!(
-            matches!(reply.payload, Some(Payload::StateResponse(_))),
+            reply(response).is_ok(),
             "session {index} was rejected below the limit"
         );
     }
-    let rejected = engine.handle(start("one-too-many".into(), 1));
+    let rejected = reply(engine.handle(start("one-too-many", 1)))
+        .expect_err("a new session above the limit must be an invalid payload");
+    assert_eq!(rejected.code, Code::InvalidPayload as i32);
+    assert!(rejected.message.contains("session limit"));
+    let restarted = engine.handle(start("session-0", 2));
     assert!(
-        matches!(rejected.payload, Some(Payload::ProtocolError(error))
-            if error.code == Code::InvalidPayload as i32
-                && error.message.contains("session limit")),
-        "a new session above the limit must be an invalid payload"
-    );
-    let restarted = engine.handle(start("session-0".into(), 2));
-    assert!(
-        matches!(restarted.payload, Some(Payload::StateResponse(_))),
+        reply(restarted).is_ok(),
         "restarting an existing session must not count against the limit"
     );
 }

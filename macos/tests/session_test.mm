@@ -15,6 +15,9 @@
 #include <unistd.h>
 #include <vector>
 
+using beankey::v2::Envelope;
+using beankey::v2::Request;
+
 static void require(bool value, const char *message) {
   if (!value) {
     std::cerr << message << '\n';
@@ -97,11 +100,11 @@ static bool transfer(int socket, void *buffer, size_t size, bool writing) {
     if (count <= 0)
       return false;
     bytes += count;
-    size -= count;
+    size -= static_cast<size_t>(count);
   }
   return true;
 }
-static bool readFrame(int socket, beankey::v1::Envelope &envelope) {
+static bool readFrame(int socket, Envelope &envelope) {
   uint32_t size = 0;
   for (unsigned shift = 0; shift <= 28; shift += 7) {
     uint8_t byte;
@@ -117,7 +120,7 @@ static bool readFrame(int socket, beankey::v1::Envelope &envelope) {
   }
   return false;
 }
-static void writeFrame(int socket, const beankey::v1::Envelope &envelope) {
+static void writeFrame(int socket, const Envelope &envelope) {
   std::string payload = envelope.SerializeAsString();
   uint32_t size = payload.size();
   do {
@@ -129,6 +132,301 @@ static void writeFrame(int socket, const beankey::v1::Envelope &envelope) {
   } while (size);
   require(transfer(socket, payload.data(), payload.size(), true),
           "write frame");
+}
+
+static Envelope responseFor(const Envelope &request) {
+  Envelope response;
+  response.set_protocol_version(beankey::Client::kProtocolVersion);
+  response.set_request_id(request.request_id());
+  response.set_session_id(request.session_id());
+  return response;
+}
+
+static void addCandidate(beankey::v2::StateResponse *state,
+                         const std::string &text, uint32_t index) {
+  auto *candidate = state->add_candidates();
+  candidate->set_text(text);
+  candidate->set_index(index);
+  candidate->set_is_regular(true);
+}
+
+struct FakeSession {
+  std::string preedit;
+  bool typo = false;
+  int typoSelection = 0;
+  std::vector<std::pair<std::string, std::string>> typos;
+  beankey::v2::StateResponse normal;
+};
+
+static void renderNormal(FakeSession &session,
+                         beankey::v2::StateResponse *state) {
+  state->set_consumed(true);
+  state->set_lm_typo_available(true);
+  state->set_learning_available(true);
+  state->set_learning_writable(true);
+  state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+  state->set_selected_candidate(-1);
+  state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+  if (!session.preedit.empty()) {
+    state->set_preedit(session.preedit);
+    if (session.preedit == "くだし") {
+      state->set_input_state(beankey::v2::INPUT_STATE_COMPOSING);
+      state->set_preedit_cursor(3);
+      state->mutable_prediction()->set_display_text("下さい");
+    } else if (session.preedit == "ください") {
+      state->set_input_state(beankey::v2::INPUT_STATE_COMPOSING);
+      state->set_preedit_cursor(4);
+    } else {
+      state->set_input_state(beankey::v2::INPUT_STATE_SELECTING);
+      state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_SELECTING);
+      state->set_selected_candidate(0);
+      state->set_preedit_cursor(session.preedit == "「」" ? 2 : 3);
+      state->set_highlighted_preedit_length(2);
+      addCandidate(state, session.preedit, 0);
+    }
+  }
+  session.normal = *state;
+}
+
+// A scripted daemon that owns typo mode, selection and lifecycle.
+static bool serve(int connection,
+                  std::vector<Envelope> &requests, int &typoRequests,
+                  bool &sawCorrelatedError) {
+  std::map<std::string, FakeSession> sessions;
+  std::map<std::string, uint64_t> requestIds;
+  Envelope request;
+  while (readFrame(connection, request)) {
+    requests.push_back(request);
+    if (request.body_case() != Envelope::kRequest)
+      return false;
+    const auto &body = request.request();
+    auto &last = requestIds[request.session_id()];
+    if (request.request_id() != last + 1)
+      return false;
+    last = request.request_id();
+    auto response = responseFor(request);
+    auto *responseBody = response.mutable_response();
+    auto &session = sessions[request.session_id()];
+    auto *state = responseBody->mutable_state_response();
+    switch (body.payload_case()) {
+    case Request::kStartSession:
+      session = FakeSession{};
+      state->set_reset(true);
+      state->set_consumed(true);
+      state->set_lm_typo_available(true);
+      state->set_learning_available(true);
+      state->set_learning_writable(true);
+      state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+      state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+      session.normal = *state;
+      break;
+    case Request::kRequestTypoCorrections: {
+      ++typoRequests;
+      if (typoRequests == 7) {
+        session.typo = false;
+        state->CopyFrom(session.normal);
+        break;
+      }
+      session.typo = true;
+      session.typoSelection = 0;
+      session.typos.clear();
+      const int count = typoRequests == 2 ? 10 : 12;
+      for (int index = 0; index < count; ++index)
+        session.typos.emplace_back("候補" + std::to_string(index),
+                                   "訂正" + std::to_string(index));
+      state->CopyFrom(session.normal);
+      state->clear_candidates();
+      for (std::size_t index = 0; index < session.typos.size(); ++index) {
+        auto *candidate = state->add_candidates();
+        candidate->set_text(session.typos[index].first);
+        candidate->set_annotation(session.typos[index].second);
+        candidate->set_index(static_cast<uint32_t>(index));
+        candidate->set_is_regular(false);
+      }
+      state->set_consumed(true);
+      state->set_selected_candidate(0);
+      state->set_candidate_window(
+          beankey::v2::CANDIDATE_WINDOW_TYPO_CORRECTION);
+      state->set_input_state(beankey::v2::INPUT_STATE_TYPO_CORRECTION);
+      break;
+    }
+    case Request::kSelectCandidate: {
+      const auto index = body.select_candidate().index();
+      if (session.typo) {
+        if (index >= session.typos.size()) {
+          responseBody->mutable_protocol_error()->set_code(
+              beankey::v2::ProtocolError::CODE_INVALID_PAYLOAD);
+          break;
+        }
+        state->set_consumed(true);
+        state->set_commit(session.typos[index].first);
+      } else {
+        state->set_consumed(true);
+        state->set_commit(session.preedit);
+      }
+      state->set_reset(true);
+      state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+      state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+      session = FakeSession{};
+      break;
+    }
+    case Request::kForgetCandidate: {
+      state->set_consumed(true);
+      state->set_preedit(session.preedit);
+      state->set_preedit_cursor(
+          static_cast<uint32_t>(session.preedit.size()));
+      state->set_input_state(beankey::v2::INPUT_STATE_SELECTING);
+      state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_SELECTING);
+      state->set_selected_candidate(0);
+      addCandidate(state, session.preedit, 0);
+      session.normal = *state;
+      break;
+    }
+    case Request::kResetLearning:
+      state->set_consumed(true);
+      session.normal = *state;
+      break;
+    case Request::kResetSession:
+      session = FakeSession{};
+      state->set_reset(true);
+      state->set_consumed(true);
+      state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+      state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+      session.normal = *state;
+      break;
+    case Request::kEndSession: {
+      const auto commit = body.end_session().commit_composition()
+                              ? session.preedit
+                              : std::string{};
+      state->set_consumed(true);
+      state->set_commit(commit);
+      state->set_reset(true);
+      state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+      state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+      session = FakeSession{};
+      break;
+    }
+    case Request::kKeyEvent: {
+      const auto &event = body.key_event();
+      const auto action = event.action();
+      if (session.typo &&
+          (action == beankey::v2::USER_ACTION_DOWN ||
+           action == beankey::v2::USER_ACTION_UP ||
+           action == beankey::v2::USER_ACTION_SPACE)) {
+        const bool forward =
+            action == beankey::v2::USER_ACTION_DOWN ||
+            (action == beankey::v2::USER_ACTION_SPACE && !event.shift());
+        session.typoSelection =
+            std::clamp(session.typoSelection + (forward ? 1 : -1), 0,
+                       static_cast<int>(session.typos.size()) - 1);
+        state->CopyFrom(session.normal);
+        state->clear_candidates();
+        for (std::size_t index = 0; index < session.typos.size(); ++index) {
+          auto *candidate = state->add_candidates();
+          candidate->set_text(session.typos[index].first);
+          candidate->set_annotation(session.typos[index].second);
+          candidate->set_index(static_cast<uint32_t>(index));
+          candidate->set_is_regular(false);
+        }
+        state->set_consumed(true);
+        state->set_selected_candidate(session.typoSelection);
+        state->set_candidate_window(
+            beankey::v2::CANDIDATE_WINDOW_TYPO_CORRECTION);
+        state->set_input_state(beankey::v2::INPUT_STATE_TYPO_CORRECTION);
+        break;
+      }
+      if (session.typo && action == beankey::v2::USER_ACTION_ENTER) {
+        state->set_consumed(true);
+        state->set_commit(session.typos[session.typoSelection].first);
+        state->set_reset(true);
+        state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+        state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+        session = FakeSession{};
+        break;
+      }
+      if (session.typo && action == beankey::v2::USER_ACTION_ESCAPE) {
+        session.typo = false;
+        state->CopyFrom(session.normal);
+        break;
+      }
+      if (session.typo)
+        session.typo = false;
+
+      if (action == beankey::v2::USER_ACTION_INPUT && event.input() == "x") {
+        response.set_request_id(request.request_id() + 1);
+        break;
+      }
+      if (action == beankey::v2::USER_ACTION_INPUT && event.input() == "e") {
+        sawCorrelatedError = true;
+        responseBody->mutable_protocol_error()->set_code(
+            beankey::v2::ProtocolError::CODE_INVALID_PAYLOAD);
+        break;
+      }
+      if (action == beankey::v2::USER_ACTION_INPUT && event.option()) {
+        state->set_consumed(true);
+        state->set_commit(event.input());
+        state->set_reset(true);
+        state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+        state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+        session = FakeSession{};
+        break;
+      }
+      if (action == beankey::v2::USER_ACTION_INPUT) {
+        session.preedit =
+            event.input() == "b" ? "「」"
+                                 : event.input() == "p" ? "くだし" : "仮名😀";
+        if (event.input() == "p") {
+          state->set_consumed(true);
+          state->set_input_state(beankey::v2::INPUT_STATE_COMPOSING);
+          state->set_preedit(session.preedit);
+          state->set_preedit_cursor(3);
+          state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+          state->set_selected_candidate(-1);
+          state->mutable_prediction()->set_display_text("下さい");
+          session.normal = *state;
+          break;
+        }
+        renderNormal(session, state);
+        break;
+      }
+      if (action == beankey::v2::USER_ACTION_TAB) {
+        require(session.preedit == "くだし",
+                "Tab reaches the active prediction session");
+        session.preedit = "ください";
+        renderNormal(session, state);
+        break;
+      }
+      if (action == beankey::v2::USER_ACTION_ESCAPE) {
+        session.preedit.clear();
+        renderNormal(session, state);
+        break;
+      }
+      if (action == beankey::v2::USER_ACTION_ENTER ||
+          action == beankey::v2::USER_ACTION_DOWN) {
+        require(!session.preedit.empty(),
+                "commit and navigation need an active composition");
+        if (action == beankey::v2::USER_ACTION_ENTER) {
+          state->set_consumed(true);
+          state->set_commit(session.preedit);
+          state->set_reset(true);
+          state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+          state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+          session = FakeSession{};
+          break;
+        }
+        renderNormal(session, state);
+        break;
+      }
+      renderNormal(session, state);
+      break;
+    }
+    default:
+      return false;
+    }
+    writeFrame(connection, response);
+  }
+  close(connection);
+  return true;
 }
 
 static void fakeDaemonTest() {
@@ -145,98 +443,21 @@ static void fakeDaemonTest() {
                sizeof(address)) == 0 &&
               listen(listener, 1) == 0,
           "listen");
-  std::vector<v1::Envelope> requests;
-  std::thread server([listener, &requests] {
-    const int socket = accept(listener, nullptr, nullptr);
-    std::map<std::string, std::string> sessions;
-    int typoRequests = 0;
-    v1::Envelope request;
-    while (readFrame(socket, request)) {
-      requests.push_back(request);
-      v1::Envelope response;
-      response.set_protocol_version(1);
-      response.set_request_id(request.request_id());
-      response.set_session_id(request.session_id());
-      if (request.has_request_typo_corrections()) {
-        ++typoRequests;
-        // Exercise twelve and ten candidates, plus an empty refresh of an
-        // already-visible list (the seventh request).
-        const int count = typoRequests == 7 ? 0 : typoRequests == 2 ? 10 : 12;
-        auto *typos = response.mutable_typo_correction_response();
-        for (int i = 0; i < count; ++i) {
-          auto *candidate = typos->add_candidates();
-          candidate->set_corrected_input("訂正" + std::to_string(i));
-          candidate->set_converted_text("候補" + std::to_string(i));
-        }
-        writeFrame(socket, response);
-        continue;
-      }
-      auto *state = response.mutable_state_response();
-      state->set_consumed(true);
-      state->set_selected_candidate(-1);
-      state->set_candidate_window(v1::CANDIDATE_WINDOW_HIDDEN);
-      auto &preedit = sessions[request.session_id()];
-      if (request.has_key_event() && request.key_event().text() == "x") {
-        response.set_request_id(request.request_id() +
-                                1); // must reset, not apply
-      } else if (request.has_key_event() &&
-                 request.key_event().action() == v1::USER_ACTION_INPUT &&
-                 request.key_event().text() == "p") {
-        preedit = "くだし";
-        auto *prediction = state->mutable_prediction();
-        prediction->set_display_text("下さい");
-        prediction->set_append_text("さい");
-        prediction->set_delete_count(1);
-      } else if (request.has_key_event() &&
-                 request.key_event().action() == v1::USER_ACTION_TAB) {
-        require(preedit == "くだし", "Tab reaches the active prediction session");
-        preedit = "ください";
-      } else if (request.has_key_event() && request.key_event().option()) {
-        // Echo the generated wire input; conversion decisions belong to daemon.
-        state->set_commit(request.key_event().input());
-        preedit.clear();
-      } else if (request.has_select_candidate() ||
-                 request.has_commit_composition() ||
-                 (request.has_key_event() &&
-                  request.key_event().action() == v1::USER_ACTION_ENTER)) {
-        state->set_commit(preedit);
-        preedit.clear();
-      } else if (request.has_select_typo_correction()) {
-        preedit = "訂正" + std::to_string(request.select_typo_correction().index());
-      } else if (request.has_key_event()) {
-        if (request.key_event().action() == v1::USER_ACTION_ESCAPE)
-          preedit.clear();
-        else
-          preedit = request.key_event().text() == "b" ? "「」" : "仮名😀";
-      }
-      if (preedit == "くだし" || preedit == "ください") {
-        state->set_input_state(v1::INPUT_STATE_COMPOSING);
-      } else if (!preedit.empty()) {
-        state->set_candidate_window(v1::CANDIDATE_WINDOW_SELECTING);
-        state->set_selected_candidate(0);
-        auto *candidate = state->add_candidates();
-        candidate->set_text(preedit);
-        candidate->set_index(0);
-        if (preedit == "「」") {
-          // Legacy field 4 must not change the normal text insertion position.
-          require(candidate->MergeFromString("\x22\x02\x08\x01"),
-                  "legacy cursor action fixture");
-        }
-      }
-      state->set_preedit(preedit);
-      state->set_preedit_cursor(preedit.empty()         ? 0
-                                : preedit == "「」"     ? 2
-                                : preedit == "ください" ? 4
-                                                        : 3);
-      state->set_highlighted_preedit_length(preedit.empty() ? 0 : 2);
-      writeFrame(socket, response);
-    }
-    close(socket);
+  std::vector<v2::Envelope> requests;
+  int typoRequests = 0;
+  bool sawCorrelatedError = false;
+  std::thread server([listener, &requests, &typoRequests,
+                      &sawCorrelatedError] {
+    const int connection = accept(listener, nullptr, nullptr);
+    require(connection >= 0, "accept");
+    require(serve(connection, requests, typoRequests, sawCorrelatedError),
+            "fake daemon script");
     close(listener);
   });
   BKDaemonConnection *connection =
       [[BKDaemonConnection alloc] initWithSocketPath:macos::string(path)
-                                            launcher:^{
+                                            launcher:^BOOL {
+                                              return YES;
                                             }];
   waitReady(connection);
   BKInputSession *session =
@@ -286,82 +507,79 @@ static void fakeDaemonTest() {
   const auto compose = [&] {
     require([session handleEvent:key(kVK_ANSI_A, @"a") client:client],
             "compose before requesting typo corrections");
-    require(![panel selectedTypoCandidate], "normal state clears typo mode");
   };
   const auto requestTypos = [&] {
     panel.requestTypoCorrections();
-    require([panel selectedTypoCandidate] == 0,
-            "new typo response starts at its first candidate");
+    require(panel.contentView.subviews.count == 9,
+            "typo response did not fill the candidate window");
   };
   const auto down = [&](int count) {
     for (int i = 0; i < count; ++i)
       require([session handleEvent:key(kVK_DownArrow, @"") client:client],
-              "local typo navigation is consumed");
+              "typo navigation is consumed by the daemon");
   };
 
   compose();
   requestTypos(); // twelve candidates
+  {
+    NSButton *first = (NSButton *)panel.contentView.subviews.firstObject;
+    require([((NSTextField *)first.subviews[1]).stringValue
+                    isEqualToString:@"候補0"] &&
+                [((NSTextField *)first.subviews[2]).stringValue
+                    isEqualToString:@"訂正0"],
+            "typo rows show converted text and its reading");
+  }
   require(![session handleEvent:key(kVK_PageDown, @"") client:client] &&
-              [panel selectedTypoCandidate] == 0,
+              [panel candidateForDigit:0] == 0,
           "PageDown remains passthrough, not a new paging binding");
   down(9);
-  require([panel selectedTypoCandidate] == 9 &&
-              [panel candidateForDigit:8] == 9,
+  require([panel candidateForDigit:8] == 9,
           "tenth correction is visible beyond the initial window");
-  require([session handleEvent:key(kVK_Space, @" ") client:client],
-          "Space selects the next correction locally");
+  require([session handleEvent:key(kVK_Space, @" ") client:client] &&
+              [panel candidateForDigit:8] == 10,
+          "Space advances the daemon-owned selection");
   down(2);
-  require([panel selectedTypoCandidate] == 11,
-          "forward typo navigation stops at the last correction");
-  require([session handleEvent:key(kVK_UpArrow, @"") client:client] &&
-              [panel selectedTypoCandidate] == 10,
-          "Up selects the previous correction locally");
-  require([session handleEvent:key(kVK_Space, @" ", NSEventModifierFlagShift)
-                        client:client] &&
-              [panel selectedTypoCandidate] == 9,
-          "ShiftSpace selects the previous correction locally");
-  require([session handleEvent:key(kVK_ANSI_N, @"n", NSEventModifierFlagControl)
-                        client:client] &&
-              [panel selectedTypoCandidate] == 10,
-          "CtrlN reuses normalized Down for typo navigation");
-  require([session handleEvent:key(kVK_ANSI_P, @"p", NSEventModifierFlagControl)
-                        client:client] &&
-              [panel selectedTypoCandidate] == 9,
-          "CtrlP reuses normalized Up for typo navigation");
-  down(2);
+  require([panel candidateForDigit:8] == 11,
+          "forward navigation clamps at the last correction");
+  require([session handleEvent:key(kVK_UpArrow, @"") client:client],
+          "Up moves the daemon-owned selection backward");
   require([session handleEvent:key(kVK_ANSI_9, @"9") client:client] &&
-              [view.string hasSuffix:@"訂正11"] &&
-              ![panel selectedTypoCandidate],
-          "visible digit nine sends absolute correction index eleven");
+              [view.string hasSuffix:@"候補11"],
+          "Up then digit commits the clamped-then-previous correction");
 
   compose();
   requestTypos(); // ten candidates
   down(9);
   row = (NSButton *)panel.contentView.subviews.lastObject;
   [row performClick:nil];
-  require([view.string hasSuffix:@"訂正9"] && ![panel selectedTypoCandidate],
+  require([view.string hasSuffix:@"候補9"] && ![panel candidateForDigit:0],
           "clicking a shifted window sends absolute correction index nine");
 
   compose();
-  requestTypos();
-  down(10);
+  requestTypos(); // twelve candidates
+  down(2);
+  require([session handleEvent:key(kVK_Space, @" ", NSEventModifierFlagShift)
+                        client:client] &&
+              [session handleEvent:key(kVK_ANSI_N, @"n",
+                                       NSEventModifierFlagControl) client:client] &&
+              [session handleEvent:key(kVK_ANSI_P, @"p",
+                                       NSEventModifierFlagControl) client:client],
+          "ShiftSpace, CtrlN and CtrlP navigate the daemon selection");
   require([session handleEvent:key(kVK_Return, @"\r") client:client] &&
-              [view.string hasSuffix:@"訂正10"] &&
-              ![panel selectedTypoCandidate],
-          "Enter selects the locally highlighted correction, not normal input");
+              [view.string hasSuffix:@"候補1"],
+          "Enter commits the daemon-highlighted correction");
 
   compose();
   requestTypos();
   down(9);
   require([session handleEvent:key(kVK_Escape, @"\033") client:client] &&
-              ![panel selectedTypoCandidate] && !panel.visible,
-          "Escape keeps the daemon cancellation behavior and clears typo UI");
+              [panel candidateForDigit:0] == 0,
+          "Escape restores the normal candidate window");
 
   compose();
   requestTypos();
   down(9);
   require([session handleEvent:key(kVK_ANSI_B, @"b") client:client] &&
-              ![panel selectedTypoCandidate] &&
               [panel candidateForDigit:0] == 0,
           "ordinary input restores a normal, unshifted candidate window");
   require([session handleEvent:key(kVK_ANSI_1, @"1") client:client],
@@ -371,8 +589,7 @@ static void fakeDaemonTest() {
   requestTypos();
   down(9);
   panel.requestTypoCorrections(); // empty refresh
-  require(![panel selectedTypoCandidate] &&
-              [panel candidateForDigit:0] == 0,
+  require([panel candidateForDigit:0] == 0,
           "empty response discards stale corrections and restores normal rows");
   require([session handleEvent:key(kVK_ANSI_1, @"1") client:client],
           "normal digit selection after an empty typo response");
@@ -381,11 +598,9 @@ static void fakeDaemonTest() {
   requestTypos();
   down(9);
   [session activate];
-  require(![panel selectedTypoCandidate] && ![panel candidateForDigit:0] &&
-              !panel.visible,
-          "activation reset discards the complete local typo list");
-  down(1); // no longer typo mode: this Down must reach the daemon exactly once
-  require(![panel selectedTypoCandidate], "normal Down does not revive typo mode");
+  require(![panel candidateForDigit:0] && !panel.visible,
+          "activation reset discards the visible typo window");
+  down(1); // the daemon still owns the mode and applies this Down once
   require([session handleEvent:key(kVK_Escape, @"\033") client:client],
           "clear composition before the bracket regression scenarios");
 
@@ -394,9 +609,9 @@ static void fakeDaemonTest() {
     view.selectedRange = NSMakeRange(3, 0);
     require([session handleEvent:key(kVK_ANSI_B, @"b") client:client],
             "bracket composition");
-    require([session handleEvent:selection == 0 ? key(kVK_Return, @"\r")
-                                                : key(kVK_ANSI_1, @"1")
-                          client:client],
+    require([session handleEvent:(selection == 0 ? key(kVK_Return, @"\r")
+                                                : key(kVK_ANSI_1, @"1"))
+                            client:client],
             "bracket selection");
     require([view.string isEqualToString:@"前😀「」後"] &&
                 !view.hasMarkedText &&
@@ -440,42 +655,49 @@ static void fakeDaemonTest() {
   require([view.string isEqualToString:@"仮名😀仮名😀"] && !view.hasMarkedText,
           "failure only clears the active marked text");
   require(!connection.ready, "mismatched response disconnects transport");
-  require(![panel selectedTypoCandidate] && ![panel candidateForDigit:0] &&
-              !panel.visible,
-          "transport failure discards local typo selection and rows");
+  require(![panel candidateForDigit:0] && !panel.visible,
+          "transport failure discards the candidate rows");
   [session deactivate:client];
   server.join();
-  std::vector<uint32_t> selectedTypos;
+
+  std::vector<uint32_t> selectedCandidates;
   int forwardedDown = 0;
   int forwardedUpOrSpace = 0;
+  int forwardedEnter = 0;
+  int forwardedEscape = 0;
   int forwardedTab = 0;
-  std::vector<std::pair<std::string, std::string>> optionInputs;
+  std::vector<std::string> optionInputs;
   for (const auto &request : requests) {
-    if (request.has_select_typo_correction())
-      selectedTypos.push_back(request.select_typo_correction().index());
-    if (request.has_key_event()) {
-      if (request.key_event().option()) {
-        require(request.key_event().text().empty(),
-                "Option bypasses ordinary frontend text routing");
-        optionInputs.emplace_back(request.key_event().input(),
-                                  request.key_event().intention());
-      }
-      forwardedTab += request.key_event().action() == v1::USER_ACTION_TAB;
-      forwardedDown += request.key_event().action() == v1::USER_ACTION_DOWN;
-      forwardedUpOrSpace += request.key_event().action() == v1::USER_ACTION_UP ||
-                            request.key_event().action() == v1::USER_ACTION_SPACE;
-    }
+    if (request.body_case() != v2::Envelope::kRequest)
+      continue;
+    const auto &body = request.request();
+    if (body.payload_case() == v2::Request::kSelectCandidate)
+      selectedCandidates.push_back(body.select_candidate().index());
+    if (body.payload_case() != v2::Request::kKeyEvent)
+      continue;
+    const auto &event = body.key_event();
+    if (event.option())
+      optionInputs.push_back(event.input());
+    forwardedTab += event.action() == v2::USER_ACTION_TAB;
+    forwardedDown += event.action() == v2::USER_ACTION_DOWN;
+    forwardedUpOrSpace += event.action() == v2::USER_ACTION_UP ||
+                          event.action() == v2::USER_ACTION_SPACE;
+    forwardedEnter += event.action() == v2::USER_ACTION_ENTER;
+    forwardedEscape += event.action() == v2::USER_ACTION_ESCAPE;
   }
-  require(
-      optionInputs == std::vector<std::pair<std::string, std::string>>(
-                          {{"å", "a"}, {"Å", "A"}, {"¯", "-"}, {"˘", ">"}}),
-      "wire separates generated Option text from Shift-retaining logical text");
-  require(selectedTypos == std::vector<uint32_t>({11, 9, 10}),
-          "digit, click and Enter use exact absolute typo indices on the wire");
+  require(optionInputs ==
+              std::vector<std::string>({"å", "Å", "¯", "˘"}),
+          "wire carries the native generated Option text");
+  require(selectedCandidates ==
+              std::vector<uint32_t>({0, 0, 11, 9, 0, 0, 0}),
+          "digit and click send absolute correction indices");
   require(forwardedTab == 1,
           "native prediction Tab is forwarded exactly once as a semantic key");
-  require(forwardedDown == 1 && forwardedUpOrSpace == 0,
-          "typo navigation is never forwarded or replayed as ordinary IPC keys");
+  require(forwardedDown >= 10 && forwardedUpOrSpace >= 4 &&
+              forwardedEnter >= 3 && forwardedEscape >= 2,
+          "typo navigation is forwarded as semantic keys");
+  require(sawCorrelatedError == false,
+          "the fake daemon must not inject a correlated error here");
   unlink(path.c_str());
   rmdir(pattern.data());
 }
@@ -495,7 +717,7 @@ static void sharedConnectionRecoveryTest() {
                    sizeof(address)) == 0 &&
               listen(listener, 1) == 0,
           "recovery listener");
-  std::array<std::vector<v1::Envelope>, 2> requests;
+  std::array<std::vector<v2::Envelope>, 2> requests;
   std::thread server([listener, &requests] {
     for (auto &received : requests) {
       const int socket = accept(listener, nullptr, nullptr);
@@ -503,20 +725,21 @@ static void sharedConnectionRecoveryTest() {
       require(socket >= 0 && setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO,
                                         &timeout, sizeof(timeout)) == 0,
               "recovery connection with bounded reads");
-      v1::Envelope request;
+      v2::Envelope request;
       while (readFrame(socket, request)) {
         received.push_back(request);
-        v1::Envelope response;
-        response.set_protocol_version(request.protocol_version());
+        v2::Envelope response;
+        response.set_protocol_version(Client::kProtocolVersion);
         response.set_request_id(request.request_id());
         response.set_session_id(request.session_id());
-        auto *state = response.mutable_state_response();
-        state->set_candidate_window(v1::CANDIDATE_WINDOW_HIDDEN);
-        if (request.has_key_event()) {
+        const auto &body = request.request();
+        auto *state = response.mutable_response()->mutable_state_response();
+        state->set_candidate_window(v2::CANDIDATE_WINDOW_HIDDEN);
+        if (body.payload_case() == v2::Request::kKeyEvent) {
           state->set_consumed(true);
-          state->set_preedit(request.key_event().input());
+          state->set_preedit(body.key_event().input());
           state->set_preedit_cursor(1);
-          if (request.key_event().input() == "x")
+          if (body.key_event().input() == "x")
             response.set_request_id(request.request_id() + 1);
         }
         writeFrame(socket, response);
@@ -527,7 +750,8 @@ static void sharedConnectionRecoveryTest() {
   });
   BKDaemonConnection *connection =
       [[BKDaemonConnection alloc] initWithSocketPath:macos::string(path)
-                                            launcher:^{
+                                            launcher:^BOOL {
+                                              return YES;
                                             }];
   waitReady(connection);
   NSMutableArray<BKInputSession *> *sessions = [NSMutableArray array];
@@ -566,25 +790,31 @@ static void sharedConnectionRecoveryTest() {
   [connection disconnect];
   server.join();
   require(
-      requests[0].size() == 9 && requests[1].size() == 5,
+      requests[0].size() == 9 && requests[1].size() == 4,
       "stale lifecycle calls send no requests on the replacement connection");
   for (int i = 0; i < 4; ++i) {
     const auto &start = requests[0][i * 2];
     const auto &input = requests[0][i * 2 + 1];
-    require(start.has_start_session() && start.request_id() == 1 &&
-                input.has_key_event() && input.request_id() == 2 &&
+    require(start.request().payload_case() == v2::Request::kStartSession &&
+                start.request_id() == 1 &&
+                input.request().payload_case() == v2::Request::kKeyEvent &&
+                input.request_id() == 2 &&
                 input.session_id() == start.session_id(),
             "each original session starts before its first key");
     require(requests[1][0].session_id() != start.session_id(),
             "recovery never reuses an old session ID");
   }
-  require(requests[1][0].has_start_session() &&
-              requests[1][1].has_key_event() &&
-              requests[1][1].key_event().input() == "b" &&
-              requests[1][2].has_key_event() &&
-              requests[1][2].key_event().input() == "c" &&
-              requests[1][3].has_commit_composition() &&
-              requests[1][4].has_end_session(),
+  require(requests[1][0].request().payload_case() ==
+                  v2::Request::kStartSession &&
+              requests[1][1].request().payload_case() ==
+                  v2::Request::kKeyEvent &&
+              requests[1][1].request().key_event().input() == "b" &&
+              requests[1][2].request().payload_case() ==
+                  v2::Request::kKeyEvent &&
+              requests[1][2].request().key_event().input() == "c" &&
+              requests[1][3].request().payload_case() ==
+                  v2::Request::kEndSession &&
+              requests[1][3].request().end_session().commit_composition(),
           "replacement connection receives StartSession before fresh input");
   for (std::size_t i = 0; i < requests[1].size(); ++i)
     require(requests[1][i].session_id() == requests[1][0].session_id() &&
@@ -597,17 +827,19 @@ static void sharedConnectionRecoveryTest() {
 static void candidateAnnotationTest() {
   BKTestTextView *view =
       [[BKTestTextView alloc] initWithFrame:NSMakeRect(0, 0, 500, 300)];
-  beankey::v1::StateResponse state;
-  state.set_candidate_window(beankey::v1::CANDIDATE_WINDOW_SELECTING);
+  beankey::v2::StateResponse state;
+  state.set_candidate_window(beankey::v2::CANDIDATE_WINDOW_SELECTING);
   state.set_selected_candidate(1);
   auto *first = state.add_candidates();
   first->set_text("これ");
   first->set_annotation("辞書");
   first->set_index(0);
+  first->set_is_regular(true);
   auto *second = state.add_candidates();
   second->set_text("これやろうかな");
   second->set_annotation("Zenzai");
   second->set_index(1);
+  second->set_is_regular(true);
   BKCandidatePanel *panel = [[BKCandidatePanel alloc] init];
   [panel showState:state client:(id<IMKTextInput>)view];
   NSButton *unselectedRow = (NSButton *)panel.contentView.subviews[0];
@@ -628,14 +860,21 @@ static void candidateAnnotationTest() {
   [panel reset];
 }
 
-static beankey::v1::TypoCorrectionResponse typoCandidates(int count) {
-  beankey::v1::TypoCorrectionResponse response;
+static beankey::v2::StateResponse typoState(int count, int selected) {
+  beankey::v2::StateResponse state;
+  state.set_candidate_window(beankey::v2::CANDIDATE_WINDOW_TYPO_CORRECTION);
+  state.set_input_state(beankey::v2::INPUT_STATE_TYPO_CORRECTION);
+  state.set_selected_candidate(selected);
+  state.set_learning_writable(true);
+  state.set_lm_typo_available(true);
   for (int i = 0; i < count; ++i) {
-    auto *candidate = response.add_candidates();
-    candidate->set_corrected_input("訂正" + std::to_string(i));
-    candidate->set_converted_text("候補" + std::to_string(i));
+    auto *candidate = state.add_candidates();
+    candidate->set_text("候補" + std::to_string(i));
+    candidate->set_annotation("訂正" + std::to_string(i));
+    candidate->set_index(i);
+    candidate->set_is_regular(false);
   }
-  return response;
+  return state;
 }
 
 static void candidateTypoWindowTest() {
@@ -644,9 +883,8 @@ static void candidateTypoWindowTest() {
   id<IMKTextInput> client = (id<IMKTextInput>)view;
   BKCandidatePanel *panel = [[BKCandidatePanel alloc] init];
   for (const int count : {0, 1, 5, 9, 10, 12}) {
-    auto response = typoCandidates(count);
-    [panel showTypos:response client:client];
-    response.Clear(); // the panel must retain the entire response, not a view
+    auto state = typoState(count, 0);
+    [panel showState:state client:client];
     for (NSUInteger digit = 0; digit < 9; ++digit) {
       const auto index = [panel candidateForDigit:digit];
       if (digit < static_cast<NSUInteger>(count))
@@ -656,71 +894,53 @@ static void candidateTypoWindowTest() {
     }
     require(![panel candidateForDigit:9], "only nine numbered rows are visible");
     if (!count) {
-      require(![panel selectedTypoCandidate] && !panel.visible &&
-                  ![panel moveTypoSelectionForward:YES client:client],
-              "empty typo response is not selectable or navigable");
+      require(!panel.visible, "empty typo state is not displayed");
       continue;
     }
     require(!panel.canBecomeKeyWindow && !panel.canBecomeMainWindow &&
                 (panel.styleMask & NSWindowStyleMaskNonactivatingPanel),
-            "navigable typo panel stays nonactivating");
+            "typo panel stays nonactivating");
     NSButton *row = (NSButton *)panel.contentView.subviews.firstObject;
     NSTextField *primary = (NSTextField *)row.subviews[1];
     NSTextField *annotation = (NSTextField *)row.subviews[2];
-    require([primary.stringValue isEqualToString:@"訂正0"] &&
-                [annotation.stringValue isEqualToString:@"候補0"],
-            "typo rows show corrected input as primary and conversion as annotation");
-    for (int selected = 0; selected < count; ++selected) {
-      require([panel selectedTypoCandidate] == selected &&
-                  [panel candidateForDigit:std::min(selected, 8)] == selected,
-              "every retained correction is reachable with a visible digit");
-      require([panel moveTypoSelectionForward:YES client:client],
-              "move through the complete retained typo response");
-    }
-    require([panel moveTypoSelectionForward:YES client:client] &&
-                [panel selectedTypoCandidate] == count - 1,
-            "typo selection does not wrap after the last candidate");
-    for (int i = 0; i < count + 2; ++i)
-      require([panel moveTypoSelectionForward:NO client:client],
-              "backward typo navigation remains available");
-    require([panel selectedTypoCandidate] == 0 &&
-                [panel candidateForDigit:0] == 0,
-            "backward navigation reveals the first row and clamps at zero");
+    require([primary.stringValue isEqualToString:@"候補0"] &&
+                [annotation.stringValue isEqualToString:@"訂正0"],
+            "typo rows show converted text as primary and reading as annotation");
+    require([row menuForEvent:NSZeroPoint] == nil,
+            "typo rows must not offer candidate actions");
+    auto shifted = typoState(count, count - 1);
+    [panel showState:shifted client:client];
+    require([panel candidateForDigit:std::min(count - 1, 8)] == count - 1,
+            "typo window reveals the selected correction");
     [panel reset];
-    require(![panel selectedTypoCandidate] && ![panel candidateForDigit:0] &&
-                ![panel moveTypoSelectionForward:YES client:client] &&
-                !panel.visible,
-            "reset discards the cached response, selection and digit mappings");
+    require(![panel candidateForDigit:0] && !panel.visible,
+            "reset discards the typo rows and digit mappings");
   }
 
-  const auto response = typoCandidates(12);
-  [panel showTypos:response client:client];
-  for (int i = 0; i < 11; ++i)
-    [panel moveTypoSelectionForward:YES client:client];
-  beankey::v1::StateResponse state;
-  state.set_candidate_window(beankey::v1::CANDIDATE_WINDOW_SELECTING);
-  state.set_selected_candidate(0);
-  auto *candidate = state.add_candidates();
+  auto state = typoState(12, 0);
+  [panel showState:state client:client];
+  beankey::v2::StateResponse normal;
+  normal.set_candidate_window(beankey::v2::CANDIDATE_WINDOW_SELECTING);
+  normal.set_selected_candidate(0);
+  auto *candidate = normal.add_candidates();
   candidate->set_text("通常候補");
   candidate->set_index(42);
-  [panel showState:state client:client];
-  require(![panel selectedTypoCandidate] &&
-              [panel candidateForDigit:0] == 42 &&
-              ![panel moveTypoSelectionForward:YES client:client],
-          "normal response clears typo mode and its shifted window origin");
-  [panel showTypos:response client:client];
-  [panel moveTypoSelectionForward:YES client:client];
-  [panel showTypos:typoCandidates(0) client:client];
-  require(![panel selectedTypoCandidate] && ![panel candidateForDigit:0] &&
-              !panel.visible,
-          "empty response replaces a previous nonempty typo list");
+  candidate->set_is_regular(true);
+  [panel showState:normal client:client];
+  require([panel candidateForDigit:0] == 42,
+          "normal response replaces the typo rows and window origin");
+  NSButton *normalRow = (NSButton *)panel.contentView.subviews.firstObject;
+  NSMenu *normalMenu = [normalRow menuForEvent:NSZeroPoint];
+  require(normalMenu != nil && normalMenu.numberOfItems == 2,
+          "regular candidates offer forget and typo-correction actions");
   [panel reset];
 }
 
 static void realDaemonTest(NSString *socketPath) {
   BKDaemonConnection *connection =
       [[BKDaemonConnection alloc] initWithSocketPath:socketPath
-                                            launcher:^{
+                                            launcher:^BOOL {
+                                              return YES;
                                             }];
   waitReady(connection);
   BKInputSession *session =

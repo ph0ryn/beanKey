@@ -4,9 +4,11 @@
 @implementation BKDaemonConnection {
   std::shared_ptr<beankey::Client> _client;
   NSString *_socketPath;
-  void (^_launcher)(void);
+  BOOL (^_launcher)(void);
   BOOL _preparing;
   NSUInteger _generation;
+  NSUInteger _preparationAttempt;
+  NSTimeInterval _retryAfter;
 }
 + (NSString *)configurationPathForSupport:(NSString *)support {
   NSString *configPath =
@@ -40,12 +42,14 @@
     connection = [[self alloc]
         initWithSocketPath:
             [runtime stringByAppendingPathComponent:@"beankey/daemon.sock"]
-                  launcher:^{
+                  launcher:^BOOL {
                     NSError *error = nil;
                     NSString *configPath = [BKDaemonConnection
                         configurationPathForSupport:support];
+                    // A missing or unreadable configuration cannot be fixed by
+                    // waiting for a daemon, so fail the launcher immediately.
                     if (!configPath)
-                      return;
+                      return NO;
                     if (![[NSFileManager defaultManager]
                                   createDirectoryAtPath:runtime
                             withIntermediateDirectories:YES
@@ -55,7 +59,7 @@
                                                   error:&error]) {
                       NSLog(@"beanKey: cannot create runtime directory: %@",
                             error);
-                      return;
+                      return NO;
                     }
                     NSTask *task = [[NSTask alloc] init];
                     task.executableURL = [BKDaemonConnection
@@ -74,7 +78,7 @@
                                              }
                                                   error:&error]) {
                       NSLog(@"beanKey: cannot create log directory: %@", error);
-                      return;
+                      return NO;
                     }
                     NSString *logPath =
                         [logs stringByAppendingPathComponent:@"daemon.log"];
@@ -87,26 +91,30 @@
                                     NSFilePosixPermissions : @0600
                                   }]) {
                       NSLog(@"beanKey: cannot create daemon log");
-                      return;
+                      return NO;
                     }
                     NSFileHandle *log =
                         [NSFileHandle fileHandleForWritingAtPath:logPath];
                     if (!log) {
                       NSLog(@"beanKey: cannot open daemon log");
-                      return;
+                      return NO;
                     }
                     [log seekToEndOfFile];
                     task.standardOutput = log;
                     task.standardError = log;
-                    if (![task launchAndReturnError:&error])
+                    if (![task launchAndReturnError:&error]) {
                       NSLog(@"beanKey: daemon launch failed: %@", error);
+                      [log closeFile];
+                      return NO;
+                    }
                     [log closeFile];
+                    return YES;
                   }];
   });
   return connection;
 }
 - (instancetype)initWithSocketPath:(NSString *)path
-                          launcher:(void (^)(void))launcher {
+                          launcher:(BOOL (^)(void))launcher {
   self = [super init];
   if (self) {
     _socketPath = [path copy];
@@ -124,39 +132,67 @@
   NSAssert([NSThread isMainThread], @"IPC composition is main-thread confined");
   if (self.ready || _preparing)
     return;
+  if ([NSDate timeIntervalSinceReferenceDate] < _retryAfter)
+    return;
   _preparing = YES;
-  const auto client = std::make_shared<beankey::Client>(_socketPath.UTF8String);
-  void (^launch)(void) = _launcher;
+  const NSUInteger attempt = ++_preparationAttempt;
   const NSUInteger generation = _generation;
+  const auto client = std::make_shared<beankey::Client>(_socketPath.UTF8String);
+  BOOL (^launch)(void) = _launcher;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    const bool connected = client->ensureConnected([launch] { launch(); },
-                                                   std::chrono::seconds(30));
+    const bool connected = client->ensureConnected(
+        [launch] { return launch() ? true : false; }, std::chrono::seconds(30));
     dispatch_async(dispatch_get_main_queue(), ^{
+      // A newer preparation attempt supersedes this one; never clear its flag.
+      if (attempt != self->_preparationAttempt)
+        return;
       self->_preparing = NO;
       if (generation != self->_generation)
         return;
-      if (connected)
+      if (connected) {
         self->_client = client;
-      else
-        NSLog(@"beanKey: daemon was not ready within 30 seconds");
+        self->_retryAfter = 0;
+      } else {
+        // Match the Fcitx addon's one-second retry backoff.
+        self->_retryAfter = [NSDate timeIntervalSinceReferenceDate] + 1.0;
+        NSLog(@"beanKey: daemon was not ready; retrying shortly");
+      }
     });
   });
 }
-- (std::optional<beankey::v1::Envelope>)request:
-    (const beankey::v1::Envelope &)request {
+- (BKDaemonResult)request:(const beankey::v2::Envelope &)request {
   NSAssert([NSThread isMainThread], @"IPC requests are main-thread confined");
-  if (!self.ready)
-    return std::nullopt;
-  auto response = _client->request(request, std::chrono::seconds(5));
-  if (!response || (!response->has_state_response() &&
-                    !response->has_typo_correction_response())) {
+  BKDaemonResult result;
+  if (!self.ready) {
     [self disconnect];
-    return std::nullopt;
+    result.connectionAlive = false;
+    return result;
   }
-  return response;
+  const auto response =
+      _client->request(request, std::chrono::seconds(5));
+  if (response.ok()) {
+    result.envelope = response.envelope;
+    return result;
+  }
+  if (response.kind == beankey::ClientErrorKind::Protocol &&
+      !response.connectionLevel) {
+    // Only the calling session is invalid; other windows keep using the
+    // shared connection.
+    return result;
+  }
+  [self disconnect];
+  result.connectionAlive = false;
+  return result;
 }
 - (void)disconnect {
-  _client.reset();
+  if (_client) {
+    _client->disconnect();
+    _client.reset();
+  }
   ++_generation;
+  // Invalidates any preparation still running against the old generation.
+  ++_preparationAttempt;
+  _preparing = NO;
+  _retryAfter = 0;
 }
 @end

@@ -11,8 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use crate::protocol::envelope::Payload;
+use crate::protocol::envelope::Body;
 use crate::protocol::protocol_error::Code;
+use crate::protocol::response::Payload as ResponsePayload;
 use crate::{Engine, FrameError, PROTOCOL_VERSION, protocol, read_envelope, write_envelope};
 
 static TERMINATING: AtomicBool = AtomicBool::new(false);
@@ -456,11 +457,12 @@ fn frame_error_envelope(error: FrameError) -> protocol::Envelope {
         protocol_version: PROTOCOL_VERSION,
         request_id: 0,
         session_id: String::new(),
-        payload: Some(Payload::ProtocolError(protocol::ProtocolError {
-            code: code as i32,
-            message: error.to_string(),
+        body: Some(Body::Response(protocol::Response {
+            payload: Some(ResponsePayload::ProtocolError(protocol::ProtocolError {
+                code: code as i32,
+                message: error.to_string(),
+            })),
         })),
-        trace: Vec::new(),
     }
 }
 
@@ -532,6 +534,9 @@ mod tests {
 
     use tempfile::TempDir;
 
+    use super::protocol::envelope::Body;
+    use super::protocol::request::Payload;
+    use super::protocol::response::Payload as ResponsePayload;
     use super::*;
 
     /// `TERMINATING` is process-wide, so tests that observe or change it must
@@ -605,29 +610,26 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             request_id: id,
             session_id: "same-external-id".into(),
-            payload: Some(payload),
-            trace: Vec::new(),
+            body: Some(Body::Request(protocol::Request {
+                payload: Some(payload),
+            })),
         }
     }
 
     fn start_request(id: u64) -> protocol::Envelope {
-        request(
-            id,
-            Payload::StartSession(protocol::StartSession {
-                input_style: protocol::InputStyle::Direct as i32,
-                keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-                ..Default::default()
-            }),
-        )
+        request(id, Payload::StartSession(protocol::StartSession::default()))
     }
 
     fn assert_state(stream: &mut UnixStream, id: u64) -> protocol::StateResponse {
         let reply = read_envelope(stream).expect("independent connection must make progress");
         assert_eq!(reply.request_id, id);
         assert_eq!(reply.session_id, "same-external-id");
-        match reply.payload {
-            Some(Payload::StateResponse(state)) => state,
-            other => panic!("unexpected response: {other:?}"),
+        match reply.body {
+            Some(Body::Response(response)) => match response.payload {
+                Some(ResponsePayload::StateResponse(state)) => state,
+                other => panic!("unexpected response: {other:?}"),
+            },
+            other => panic!("unexpected envelope body: {other:?}"),
         }
     }
 
@@ -666,7 +668,7 @@ mod tests {
                 2,
                 Payload::KeyEvent(protocol::KeyEvent {
                     action: protocol::UserAction::Input as i32,
-                    text: "はし".into(),
+                    input: "はし".into(),
                     ..Default::default()
                 }),
             ),
@@ -692,7 +694,7 @@ mod tests {
         assert!(assert_state(&mut b, 2).preedit.is_empty());
         write_envelope(
             &mut b,
-            &request(3, Payload::EndSession(protocol::EndSession {})),
+            &request(3, Payload::EndSession(protocol::EndSession::default())),
         )
         .unwrap();
         assert_state(&mut b, 3);
@@ -704,7 +706,7 @@ mod tests {
                 5,
                 Payload::KeyEvent(protocol::KeyEvent {
                     action: protocol::UserAction::Input as i32,
-                    text: "ねこ".into(),
+                    input: "ねこ".into(),
                     ..Default::default()
                 }),
             ),
@@ -760,8 +762,10 @@ mod tests {
         let start = start_request(1);
         // Verify the same request succeeds before making its response unwritable.
         assert!(matches!(
-            engine.handle(start.clone()).payload,
-            Some(Payload::StateResponse(_))
+            engine.handle(start.clone()).body,
+            Some(Body::Response(protocol::Response {
+                payload: Some(ResponsePayload::StateResponse(_)),
+            }))
         ));
         let (mut client, server) = UnixStream::pair().unwrap();
         // Keep the peer object open for Darwin's SO_RCVTIMEO, but disallow replies.
@@ -799,10 +803,12 @@ mod tests {
         malformed.push(0x02); // The tenth byte cannot represent bits above u64.
         bad.write_all(&malformed).unwrap();
         let failure = read_envelope(&mut bad).unwrap();
-        assert!(
-            matches!(failure.payload, Some(Payload::ProtocolError(error))
-            if error.code == Code::InvalidPayload as i32)
-        );
+        assert!(matches!(
+            failure.body,
+            Some(Body::Response(protocol::Response {
+                payload: Some(ResponsePayload::ProtocolError(error)),
+            })) if error.code == Code::InvalidPayload as i32
+        ));
         assert_eq!(bad.read(&mut [0]).unwrap(), 0);
         bad_worker.join().unwrap();
         write_envelope(

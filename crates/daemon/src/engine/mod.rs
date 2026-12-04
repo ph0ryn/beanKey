@@ -20,8 +20,9 @@ use beankey_converter::{
 
 use crate::config::{DaemonConfig, LearningConfig};
 use crate::protocol;
-use crate::protocol::envelope::Payload;
+use crate::protocol::envelope::Body;
 use crate::protocol::protocol_error::Code;
+use crate::protocol::request::Payload;
 use crate::zenz;
 
 pub use self::resources::{ConversionResourceError, EngineOpenError};
@@ -30,14 +31,12 @@ use self::input_normalizer::{
     normalize_input_event, option_direct_input_text, surrounding_context,
     surrounding_with_left_context, valid_event_text,
 };
-use self::protocol_adapter::{
-    input_style, keyboard_language, make_state, make_typo_response, protocol_error, state_envelope,
-};
+use self::protocol_adapter::{make_state, protocol_error, state_envelope};
 use self::resources::SharedResources;
 use self::session::{
     DisplayCandidate, InputLanguage, InputMode, SessionRequestResult, SessionState,
-    current_marked_text, input_prediction, insert_event, page_candidates,
-    reveal_additional_candidate, selection_number, suffix_edit_prediction,
+    current_marked_text, input_prediction, insert_event, reveal_additional_candidate,
+    selection_number, suffix_edit_prediction,
 };
 
 /// Practical upper bound for sessions carried by one frontend connection.
@@ -202,14 +201,32 @@ impl Engine {
     pub fn handle(&mut self, envelope: protocol::Envelope) -> protocol::Envelope {
         let request_id = envelope.request_id;
         let session_id = envelope.session_id.clone();
-        let payload = match envelope.payload {
-            Some(payload) => payload,
+        let payload = match envelope.body {
+            Some(Body::Request(request)) => match request.payload {
+                Some(payload) => payload,
+                None => {
+                    return protocol_error(
+                        request_id,
+                        session_id,
+                        Code::InvalidPayload,
+                        "missing request payload",
+                    );
+                }
+            },
+            Some(Body::Response(_)) => {
+                return protocol_error(
+                    request_id,
+                    session_id,
+                    Code::InvalidPayload,
+                    "response payload sent as a request",
+                );
+            }
             None => {
                 return protocol_error(
                     request_id,
                     session_id,
                     Code::InvalidPayload,
-                    "missing payload",
+                    "missing envelope body",
                 );
             }
         };
@@ -240,25 +257,6 @@ impl Engine {
                     );
                 }
                 let resources = &self.resources;
-                let input_style = if protocol::InputStyle::try_from(start.input_style)
-                    == Ok(protocol::InputStyle::Unspecified)
-                {
-                    Some(resources.default_input_style.clone())
-                } else {
-                    input_style(
-                        start.input_style,
-                        &start.custom_input_table,
-                        &resources.tables,
-                    )
-                };
-                let Some(input_style) = input_style else {
-                    return protocol_error(
-                        request_id,
-                        session_id,
-                        Code::InvalidPayload,
-                        "invalid input style",
-                    );
-                };
                 let surrounding = match surrounding_context(start.surrounding_text.as_ref()) {
                     Ok(surrounding) => surrounding,
                     Err(message) => {
@@ -269,22 +267,6 @@ impl Engine {
                             message,
                         );
                     }
-                };
-                let keyboard_language =
-                    if protocol::KeyboardLanguage::try_from(start.keyboard_language)
-                        == Ok(protocol::KeyboardLanguage::Unspecified)
-                    {
-                        Some(resources.default_keyboard_language)
-                    } else {
-                        keyboard_language(start.keyboard_language)
-                    };
-                let Some(keyboard_language) = keyboard_language else {
-                    return protocol_error(
-                        request_id,
-                        session_id,
-                        Code::InvalidPayload,
-                        "invalid keyboard language",
-                    );
                 };
                 let mut conversion = ConversionSession::new();
                 conversion.import_dynamic_user_dictionary(
@@ -318,7 +300,7 @@ impl Engine {
                     session_id.clone(),
                     SessionState {
                         conversion,
-                        input_style,
+                        input_style: resources.default_input_style.clone(),
                         last_request_id: request_id,
                         selected_candidate: 0,
                         input_mode: InputMode::None,
@@ -332,11 +314,13 @@ impl Engine {
                         live_conversion_enabled: resources.live_conversion,
                         surrounding,
                         request_options: RequestOptions {
-                            keyboard_language,
+                            keyboard_language: resources.default_keyboard_language,
                             ..resources.request_options.clone()
                         },
                         live_candidate: None,
                         typo_corrections: Vec::new(),
+                        typo_selection: 0,
+                        typo_return_mode: InputMode::None,
                         lm_typo_available: resources.lm_typo_enabled,
                         learning_available: resources.learning_available,
                         learning_writable: resources.learning_writable,
@@ -359,14 +343,6 @@ impl Engine {
                     },
                 )
             }
-            Payload::StateResponse(_)
-            | Payload::TypoCorrectionResponse(_)
-            | Payload::ProtocolError(_) => protocol_error(
-                request_id,
-                session_id,
-                Code::InvalidPayload,
-                "response payload sent as a request",
-            ),
             request => self.handle_session_request(request_id, session_id, request),
         }
     }
@@ -403,44 +379,43 @@ impl Engine {
             resources: &*resources,
             zenz_evaluator,
         };
-        if matches!(request, Payload::EndSession(_)) {
-            if let Err(error) = session.conversion.commit_learning() {
-                return protocol_error(
+        let response = match request {
+            Payload::EndSession(end) => {
+                let commit = if end.commit_composition {
+                    current_marked_text(session, &resources.tables)
+                } else {
+                    String::new()
+                };
+                if let Err(error) = session.conversion.commit_learning() {
+                    session.reset();
+                    return protocol_error(
+                        request_id,
+                        session_id,
+                        Code::Internal,
+                        format!("learning memory commit failed: {error}"),
+                    );
+                }
+                let consumed = !commit.is_empty();
+                session.reset();
+                return state_envelope(
                     request_id,
                     session_id,
-                    Code::Internal,
-                    format!("learning memory commit failed: {error}"),
+                    make_state(session, consumed, commit, true),
                 );
             }
-            return state_envelope(
-                request_id,
-                session_id,
-                protocol::StateResponse {
-                    reset: true,
-                    input_state: protocol::InputState::None as i32,
-                    candidate_window: protocol::CandidateWindow::Hidden as i32,
-                    lm_typo_available: session.lm_typo_available,
-                    learning_available: session.learning_available,
-                    learning_writable: session.learning_writable,
-                    ..Default::default()
-                },
-            );
-        }
-        if matches!(request, Payload::RequestTypoCorrections(_)) {
-            let result = context.request_typo_corrections(session, session.conversion.composing());
-            match result {
-                Ok(candidates) => {
-                    session.typo_corrections.clone_from(&candidates);
-                    return make_typo_response(request_id, session_id, candidates);
-                }
-                Err((code, message)) => {
-                    session.reset();
-                    return protocol_error(request_id, session_id, code, message);
+            Payload::RequestTypoCorrections(_) => {
+                match context.request_typo_corrections(session, session.conversion.composing()) {
+                    Ok(candidates) if !candidates.is_empty() => {
+                        session.begin_typo_correction(candidates);
+                        Ok(make_state(session, true, String::new(), false))
+                    }
+                    Ok(_) => {
+                        session.exit_typo_correction();
+                        Ok(make_state(session, true, String::new(), false))
+                    }
+                    Err((code, message)) => Err((code, message)),
                 }
             }
-        }
-
-        let response = match request {
             Payload::ResetSession(_) => {
                 session.reset();
                 Ok(protocol::StateResponse {
@@ -469,49 +444,28 @@ impl Engine {
                 }
             }
             Payload::SelectCandidate(selection) => {
-                context.select_candidate(session, selection.index as usize)
-            }
-            Payload::SelectTypoCorrection(selection) => {
-                context.select_typo_correction(session, selection.index as usize)
+                if session.input_mode == InputMode::TypoCorrection {
+                    context.commit_typo_correction(session, selection.index as usize)
+                } else {
+                    context.select_candidate(session, selection.index as usize)
+                }
             }
             Payload::ForgetCandidate(forget) => {
+                session.exit_typo_correction();
                 context.forget_candidate(session, forget.index as usize)
             }
-            Payload::ResetLearning(_) => context.reset_learning(session),
-            Payload::PageCandidates(page) => {
-                if !page_candidates(session, page) {
-                    return protocol_error(
-                        request_id,
-                        session_id,
-                        Code::InvalidPayload,
-                        "invalid candidate page request",
-                    );
-                }
-                session.live_candidate = None;
-                Ok(make_state(session, true, String::new(), false))
+            Payload::ResetLearning(_) => {
+                session.exit_typo_correction();
+                context.reset_learning(session)
             }
             Payload::CommitComposition(_) => {
-                let commit = current_marked_text(session, &context.resources.tables);
+                session.exit_typo_correction();
+                let commit = current_marked_text(session, &resources.tables);
                 let consumed = !commit.is_empty();
                 session.reset();
-                Ok(protocol::StateResponse {
-                    consumed,
-                    commit,
-                    reset: consumed,
-                    input_state: protocol::InputState::None as i32,
-                    candidate_window: protocol::CandidateWindow::Hidden as i32,
-                    lm_typo_available: session.lm_typo_available,
-                    learning_available: session.learning_available,
-                    learning_writable: session.learning_writable,
-                    ..Default::default()
-                })
+                Ok(make_state(session, consumed, commit, true))
             }
-            Payload::StartSession(_)
-            | Payload::EndSession(_)
-            | Payload::RequestTypoCorrections(_)
-            | Payload::StateResponse(_)
-            | Payload::TypoCorrectionResponse(_)
-            | Payload::ProtocolError(_) => {
+            Payload::StartSession(_) => {
                 Err((Code::InvalidPayload, "invalid session request".into()))
             }
         };
@@ -611,11 +565,39 @@ impl SessionContext<'_> {
     fn handle_key(
         &mut self,
         session: &mut SessionState,
-        mut event: protocol::KeyEvent,
+        event: protocol::KeyEvent,
     ) -> SessionRequestResult<protocol::StateResponse> {
-        session.typo_corrections.clear();
         let action = protocol::UserAction::try_from(event.action)
             .unwrap_or(protocol::UserAction::Unspecified);
+
+        if session.input_mode == InputMode::TypoCorrection {
+            match action {
+                protocol::UserAction::Down => {
+                    session.move_typo_selection(1);
+                    return Ok(make_state(session, true, String::new(), false));
+                }
+                protocol::UserAction::Up => {
+                    session.move_typo_selection(-1);
+                    return Ok(make_state(session, true, String::new(), false));
+                }
+                protocol::UserAction::Space if !event.shift => {
+                    session.move_typo_selection(1);
+                    return Ok(make_state(session, true, String::new(), false));
+                }
+                protocol::UserAction::Space => {
+                    session.move_typo_selection(-1);
+                    return Ok(make_state(session, true, String::new(), false));
+                }
+                protocol::UserAction::Enter => {
+                    return self.commit_typo_correction(session, session.typo_selection);
+                }
+                protocol::UserAction::Escape => {
+                    session.exit_typo_correction();
+                    return Ok(make_state(session, true, String::new(), false));
+                }
+                _ => session.exit_typo_correction(),
+            }
+        }
 
         if action == protocol::UserAction::Input
             && session.input_mode == InputMode::None
@@ -628,7 +610,7 @@ impl SessionContext<'_> {
             return Ok(make_state(session, true, text, false));
         }
 
-        normalize_input_event(&mut event, self.resources.input_behavior);
+        let normalized = normalize_input_event(&event, self.resources.input_behavior);
 
         if session.input_mode == InputMode::Unicode {
             return self.handle_unicode_input(session, action, &event);
@@ -673,7 +655,7 @@ impl SessionContext<'_> {
             && session.input_language == InputLanguage::English
         {
             let input = if event.input.is_empty() {
-                event.text.clone()
+                normalized.text.clone()
             } else {
                 event.input.clone()
             };
@@ -684,12 +666,18 @@ impl SessionContext<'_> {
 
         if action == protocol::UserAction::Input
             && session.input_mode == InputMode::Selecting
-            && let Some(number) = selection_number(&event.text)
+            && let Some(number) = selection_number(&normalized.text)
         {
             if number == 0 {
                 let commit = current_marked_text(session, &self.resources.tables);
                 session.reset();
-                insert_event(session, &event, &self.resources.tables);
+                insert_event(
+                    session,
+                    &event,
+                    &normalized.text,
+                    &normalized.logical,
+                    &self.resources.tables,
+                );
                 session.input_mode = InputMode::Composing;
                 self.request_candidates(session)?;
                 return Ok(make_state(session, true, commit, false));
@@ -759,6 +747,9 @@ impl SessionContext<'_> {
                 InputMode::Unicode => {
                     unreachable!("Unicode input is handled before the main state machine")
                 }
+                InputMode::TypoCorrection => {
+                    unreachable!("typo correction is handled before the main state machine")
+                }
             },
             protocol::UserAction::Enter if session.input_mode != InputMode::None => {
                 if session.input_mode == InputMode::Selecting {
@@ -814,6 +805,9 @@ impl SessionContext<'_> {
                 InputMode::Unicode => {
                     unreachable!("Unicode input is handled before the main state machine")
                 }
+                InputMode::TypoCorrection => {
+                    unreachable!("typo correction is handled before the main state machine")
+                }
             },
             protocol::UserAction::Down => match session.input_mode {
                 InputMode::Composing | InputMode::Previewing => {
@@ -838,6 +832,9 @@ impl SessionContext<'_> {
                 InputMode::None => return Ok(make_state(session, false, String::new(), false)),
                 InputMode::Unicode => {
                     unreachable!("Unicode input is handled before the main state machine")
+                }
+                InputMode::TypoCorrection => {
+                    unreachable!("typo correction is handled before the main state machine")
                 }
             },
             protocol::UserAction::Up => {
@@ -984,7 +981,7 @@ impl SessionContext<'_> {
                 let consumed = session.input_mode != InputMode::None;
                 return Ok(make_state(session, consumed, String::new(), false));
             }
-            protocol::UserAction::Input if valid_event_text(&event) => {
+            protocol::UserAction::Input if valid_event_text(&event, &normalized.text) => {
                 let commit = matches!(
                     session.input_mode,
                     InputMode::Previewing | InputMode::Selecting
@@ -998,7 +995,13 @@ impl SessionContext<'_> {
                 }
                 session.segment_surface_count = None;
                 session.last_was_backspace = false;
-                insert_event(session, &event, &self.resources.tables);
+                insert_event(
+                    session,
+                    &event,
+                    &normalized.text,
+                    &normalized.logical,
+                    &self.resources.tables,
+                );
                 session.input_mode = InputMode::Composing;
                 self.request_candidates(session)?;
                 return Ok(make_state(session, true, commit, false));
@@ -1038,6 +1041,9 @@ impl SessionContext<'_> {
                 session.reset();
             }
             InputMode::Unicode => {}
+            InputMode::TypoCorrection => {
+                unreachable!("typo correction is handled before Unicode input")
+            }
         }
         session.input_mode = InputMode::Unicode;
         session.unicode_input.clear();
@@ -1099,7 +1105,6 @@ impl SessionContext<'_> {
         index: usize,
         remainder_mode: InputMode,
     ) -> SessionRequestResult<protocol::StateResponse> {
-        session.typo_corrections.clear();
         let selected = session
             .display_candidates
             .get(index)
@@ -1191,15 +1196,15 @@ impl SessionContext<'_> {
         Ok(())
     }
 
-    fn select_typo_correction(
+    fn commit_typo_correction(
         &mut self,
         session: &mut SessionState,
         index: usize,
     ) -> SessionRequestResult<protocol::StateResponse> {
-        let correction = session
+        let commit = session
             .typo_corrections
             .get(index)
-            .cloned()
+            .map(|correction| correction.converted_text.clone())
             .ok_or_else(|| {
                 (
                     Code::InvalidPayload,
@@ -1207,17 +1212,7 @@ impl SessionContext<'_> {
                 )
             })?;
         session.reset();
-        Ok(protocol::StateResponse {
-            consumed: true,
-            commit: correction.converted_text,
-            reset: true,
-            input_state: protocol::InputState::None as i32,
-            candidate_window: protocol::CandidateWindow::Hidden as i32,
-            lm_typo_available: session.lm_typo_available,
-            learning_available: session.learning_available,
-            learning_writable: session.learning_writable,
-            ..Default::default()
-        })
+        Ok(make_state(session, true, commit, true))
     }
 
     fn forget_candidate(
@@ -1225,7 +1220,6 @@ impl SessionContext<'_> {
         session: &mut SessionState,
         index: usize,
     ) -> SessionRequestResult<protocol::StateResponse> {
-        session.typo_corrections.clear();
         let candidate = session
             .display_candidates
             .get(index)
@@ -1255,7 +1249,6 @@ impl SessionContext<'_> {
         &mut self,
         session: &mut SessionState,
     ) -> SessionRequestResult<protocol::StateResponse> {
-        session.typo_corrections.clear();
         session.conversion.reset_learning().map_err(|error| {
             (
                 Code::Internal,

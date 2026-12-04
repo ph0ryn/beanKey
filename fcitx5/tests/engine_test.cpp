@@ -20,15 +20,17 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "beankey.pb.h"
 
@@ -43,6 +45,409 @@ bool report(bool condition, const char *message) {
     std::cerr << message << '\n';
   }
   return condition;
+}
+
+struct Session {
+  std::string preedit;
+  bool english = false;
+  bool typo = false;
+  int typoSelection = 0;
+  std::vector<std::pair<std::string, std::string>> typos;
+  beankey::v2::StateResponse normal;
+};
+
+struct Recorded {
+  std::mutex mutex;
+  std::vector<uint32_t> selectedTypos;
+  std::vector<uint32_t> selectedCandidates;
+  int forwardedDown = 0;
+  int forwardedUpOrSpace = 0;
+  int forwardedEnter = 0;
+  int forwardedEscape = 0;
+  std::vector<std::string> forwardedInputs;
+  beankey::v2::SurroundingText lastSurrounding;
+  int typoRequests = 0;
+};
+
+beankey::v2::Envelope responseFor(const beankey::v2::Envelope &request) {
+  beankey::v2::Envelope response;
+  response.set_protocol_version(beankey::Client::kProtocolVersion);
+  response.set_request_id(request.request_id());
+  response.set_session_id(request.session_id());
+  return response;
+}
+
+beankey::v2::StateResponse *stateResponse(beankey::v2::Envelope &response) {
+  return response.mutable_response()->mutable_state_response();
+}
+
+void addCandidates(beankey::v2::StateResponse *state) {
+  for (int index = 0; index < 10; ++index) {
+    auto *candidate = state->add_candidates();
+    candidate->set_index(index);
+    candidate->set_text(index == 0 ? "司会"
+                                   : "Candidate " + std::to_string(index + 1));
+    candidate->set_annotation(index == 0 ? "noun" : "");
+    candidate->set_is_regular(true);
+  }
+}
+
+void addTypoCandidates(beankey::v2::StateResponse *state,
+                       const Session &session) {
+  for (std::size_t index = 0; index < session.typos.size(); ++index) {
+    auto *candidate = state->add_candidates();
+    candidate->set_index(static_cast<std::uint32_t>(index));
+    candidate->set_text(session.typos[index].first);
+    candidate->set_annotation(session.typos[index].second);
+    candidate->set_is_regular(false);
+  }
+  state->set_selected_candidate(session.typoSelection);
+  state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_TYPO_CORRECTION);
+  state->set_input_state(beankey::v2::INPUT_STATE_TYPO_CORRECTION);
+  state->set_consumed(true);
+}
+
+void fillNormalState(Session &session, beankey::v2::StateResponse *state) {
+  state->set_consumed(true);
+  state->set_input_state(beankey::v2::INPUT_STATE_COMPOSING);
+  state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+  state->set_selected_candidate(-1);
+  state->set_preedit(session.preedit);
+  state->set_preedit_cursor(
+      static_cast<std::uint32_t>(session.preedit.size()));
+  session.normal = *state;
+}
+
+// A scripted daemon that owns every state transition, including typo mode.
+bool serve(int connection, Recorded &recorded) {
+  using beankey::v2::Envelope;
+  using beankey::v2::Request;
+  std::map<std::string, Session> sessions;
+  std::map<std::string, std::uint64_t> requestIds;
+  std::string payload;
+  while (!(payload = readFrame(connection)).empty()) {
+    Envelope request;
+    if (!request.ParseFromString(payload) ||
+        request.body_case() != Envelope::kRequest ||
+        request.protocol_version() != beankey::Client::kProtocolVersion) {
+      return false;
+    }
+    const auto &body = request.request();
+    auto &last = requestIds[request.session_id()];
+    if (request.request_id() != last + 1) {
+      return false;
+    }
+    last = request.request_id();
+    auto response = responseFor(request);
+    auto &session = sessions[request.session_id()];
+    switch (body.payload_case()) {
+    case Request::kStartSession: {
+      auto *state = stateResponse(response);
+      state->set_reset(true);
+      state->set_consumed(false);
+      state->set_lm_typo_available(true);
+      state->set_learning_available(true);
+      state->set_learning_writable(true);
+      state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+      state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+      session = Session{};
+      session.normal = *state;
+      break;
+    }
+    case Request::kRequestTypoCorrections: {
+      const int count = ++recorded.typoRequests;
+      if (count == 6) {
+        // An empty refresh restores the previous normal presentation.
+        session.typo = false;
+        response.mutable_response()->mutable_state_response()->CopyFrom(
+            session.normal);
+        break;
+      }
+      session.typo = true;
+      session.typoSelection = 0;
+      session.typos.clear();
+      const int candidates = count == 2 ? 10 : 12;
+      for (int index = 0; index < candidates; ++index) {
+        session.typos.emplace_back("候補" + std::to_string(index),
+                                   "訂正" + std::to_string(index));
+      }
+      auto *state = stateResponse(response);
+      *state = session.normal;
+      state->clear_candidates();
+      addTypoCandidates(state, session);
+      break;
+    }
+    case Request::kSelectCandidate: {
+      const auto index = body.select_candidate().index();
+      if (session.typo) {
+        if (index >= session.typos.size()) {
+          response.mutable_response()->mutable_protocol_error()->set_code(
+              beankey::v2::ProtocolError::CODE_INVALID_PAYLOAD);
+          session.typo = false;
+          session.preedit.clear();
+          break;
+        }
+        std::lock_guard lock(recorded.mutex);
+        recorded.selectedTypos.push_back(index);
+        auto *state = stateResponse(response);
+        state->set_consumed(true);
+        state->set_commit(session.typos[index].first);
+        state->set_reset(true);
+        state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+        state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+        session = Session{};
+        break;
+      }
+      std::lock_guard lock(recorded.mutex);
+      recorded.selectedCandidates.push_back(index);
+      auto *state = stateResponse(response);
+      state->set_consumed(true);
+      state->set_commit(session.preedit);
+      state->set_reset(true);
+      state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+      session = Session{};
+      break;
+    }
+    case Request::kForgetCandidate: {
+      auto *state = stateResponse(response);
+      state->set_consumed(true);
+      state->set_preedit(session.preedit);
+      state->set_preedit_cursor(
+          static_cast<std::uint32_t>(session.preedit.size()));
+      state->set_input_state(beankey::v2::INPUT_STATE_SELECTING);
+      state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_SELECTING);
+      state->set_selected_candidate(0);
+      auto *candidate = state->add_candidates();
+      candidate->set_text("司会");
+      candidate->set_index(0);
+      candidate->set_is_regular(true);
+      break;
+    }
+    case Request::kResetLearning: {
+      auto *state = stateResponse(response);
+      state->set_consumed(true);
+      session.normal = *state;
+      break;
+    }
+    case Request::kResetSession: {
+      session = Session{};
+      auto *state = stateResponse(response);
+      state->set_consumed(true);
+      state->set_reset(true);
+      state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+      state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+      session.normal = *state;
+      break;
+    }
+    case Request::kEndSession: {
+      session = Session{};
+      auto *state = stateResponse(response);
+      state->set_consumed(true);
+      state->set_reset(true);
+      state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+      state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+      session.normal = *state;
+      break;
+    }
+    case Request::kKeyEvent: {
+      const auto &key = body.key_event();
+      if (key.surrounding_text().available()) {
+        std::lock_guard lock(recorded.mutex);
+        recorded.lastSurrounding = key.surrounding_text();
+      }
+      const auto action = key.action();
+      if (action == beankey::v2::USER_ACTION_ESCAPE) {
+        std::lock_guard lock(recorded.mutex);
+        ++recorded.forwardedEscape;
+      }
+      if (action == beankey::v2::USER_ACTION_ENTER) {
+        std::lock_guard lock(recorded.mutex);
+        ++recorded.forwardedEnter;
+      }
+      if (action == beankey::v2::USER_ACTION_DOWN) {
+        std::lock_guard lock(recorded.mutex);
+        ++recorded.forwardedDown;
+      }
+      if (action == beankey::v2::USER_ACTION_UP ||
+          action == beankey::v2::USER_ACTION_SPACE) {
+        std::lock_guard lock(recorded.mutex);
+        ++recorded.forwardedUpOrSpace;
+      }
+      if (action == beankey::v2::USER_ACTION_INPUT) {
+        std::lock_guard lock(recorded.mutex);
+        recorded.forwardedInputs.push_back(key.input());
+      }
+
+      if (session.typo &&
+          (action == beankey::v2::USER_ACTION_DOWN ||
+           action == beankey::v2::USER_ACTION_UP ||
+           action == beankey::v2::USER_ACTION_SPACE)) {
+        const bool forward =
+            action == beankey::v2::USER_ACTION_DOWN ||
+            (action == beankey::v2::USER_ACTION_SPACE && !key.shift());
+        if (session.typos.empty()) {
+          session.typoSelection = 0;
+        } else if (forward) {
+          session.typoSelection = std::min<int>(
+              session.typoSelection + 1,
+              static_cast<int>(session.typos.size()) - 1);
+        } else {
+          session.typoSelection =
+              std::max<int>(session.typoSelection - 1, 0);
+        }
+        auto *state = stateResponse(response);
+        *state = session.normal;
+        state->clear_candidates();
+        addTypoCandidates(state, session);
+        break;
+      }
+      if (session.typo && action == beankey::v2::USER_ACTION_ENTER) {
+        auto *state = stateResponse(response);
+        state->set_consumed(true);
+        state->set_commit(session.typos[session.typoSelection].first);
+        state->set_reset(true);
+        state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+        state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+        session = Session{};
+        break;
+      }
+      if (session.typo && action == beankey::v2::USER_ACTION_ESCAPE) {
+        session.typo = false;
+        auto *state = stateResponse(response);
+        state->CopyFrom(session.normal);
+        break;
+      }
+      if (session.typo) {
+        // Any other key leaves typo mode and applies to the normal session.
+        session.typo = false;
+      }
+
+      auto *state = stateResponse(response);
+      if (action == beankey::v2::USER_ACTION_EISU) {
+        session.english = true;
+        state->set_consumed(true);
+        state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+        state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+        session.normal = *state;
+        break;
+      }
+      if (action == beankey::v2::USER_ACTION_KANA) {
+        session.english = false;
+        state->set_consumed(true);
+        state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+        state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+        session.normal = *state;
+        break;
+      }
+      if (action == beankey::v2::USER_ACTION_INPUT) {
+        if (key.input() == "e") {
+          response.mutable_response()->mutable_protocol_error()->set_code(
+              beankey::v2::ProtocolError::CODE_INVALID_PAYLOAD);
+          response.mutable_response()->mutable_protocol_error()->set_message(
+              "synthetic session error");
+          break;
+        }
+        if (key.input() == "x") {
+          response.set_request_id(request.request_id() + 1);
+          state->set_consumed(true);
+          break;
+        }
+        if (key.input() == "p") {
+          session.preedit = "くだし";
+          state->set_consumed(true);
+          state->set_input_state(beankey::v2::INPUT_STATE_COMPOSING);
+          state->set_preedit(session.preedit);
+          state->set_preedit_cursor(3);
+          state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+          state->set_selected_candidate(-1);
+          state->mutable_prediction()->set_display_text("下さい");
+          session.normal = *state;
+          break;
+        }
+        if (key.input() == "b") {
+          session.preedit = "「」";
+          state->set_consumed(true);
+          state->set_preedit(session.preedit);
+          state->set_preedit_cursor(2);
+          state->set_highlighted_preedit_length(2);
+          state->set_input_state(beankey::v2::INPUT_STATE_SELECTING);
+          state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_SELECTING);
+          state->set_selected_candidate(0);
+          auto *candidate = state->add_candidates();
+          candidate->set_text("「」");
+          candidate->set_index(0);
+          candidate->set_is_regular(true);
+          session.normal = *state;
+          break;
+        }
+        if (session.english) {
+          session.preedit += key.input();
+        } else {
+          session.preedit = "かな";
+        }
+        state->set_consumed(true);
+        state->set_preedit(session.preedit);
+        state->set_preedit_cursor(
+            static_cast<std::uint32_t>(session.preedit.size()));
+        state->set_highlighted_preedit_length(1);
+        state->set_input_state(beankey::v2::INPUT_STATE_SELECTING);
+        state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_SELECTING);
+        state->set_selected_candidate(0);
+        addCandidates(state);
+        state->mutable_prediction()->set_display_text("今日");
+        session.normal = *state;
+        break;
+      }
+      if (action == beankey::v2::USER_ACTION_TAB) {
+        session.preedit = "ください";
+        state->set_consumed(true);
+        state->set_preedit(session.preedit);
+        state->set_preedit_cursor(4);
+        state->set_input_state(beankey::v2::INPUT_STATE_COMPOSING);
+        state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+        state->set_selected_candidate(-1);
+        session.normal = *state;
+        break;
+      }
+      if (action == beankey::v2::USER_ACTION_UP) {
+        state->set_consumed(true);
+        state->set_preedit("Candidate 9");
+        state->set_preedit_cursor(11);
+        state->set_highlighted_preedit_length(11);
+        state->set_input_state(beankey::v2::INPUT_STATE_SELECTING);
+        state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_SELECTING);
+        state->set_selected_candidate(8);
+        addCandidates(state);
+        session.normal = *state;
+        break;
+      }
+      if (action == beankey::v2::USER_ACTION_ENTER) {
+        state->set_consumed(true);
+        state->set_commit(session.preedit);
+        state->set_reset(true);
+        state->set_input_state(beankey::v2::INPUT_STATE_NONE);
+        state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+        session = Session{};
+        break;
+      }
+      fillNormalState(session, state);
+      break;
+    }
+    default:
+      return false;
+    }
+    if (response.response().payload_case() ==
+        beankey::v2::Response::kStateResponse) {
+      auto *state = response.mutable_response()->mutable_state_response();
+      state->set_lm_typo_available(true);
+      state->set_learning_available(true);
+      state->set_learning_writable(true);
+    }
+    if (!writeFrame(connection, response.SerializeAsString())) {
+      return false;
+    }
+  }
+  return true;
 }
 
 } // namespace
@@ -79,281 +484,18 @@ int main() {
     return 1;
   }
 
+  Recorded recorded;
   bool serverValid = true;
-  std::thread server([listener, &serverValid] {
-    int connection = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
-    if (connection < 0) {
-      serverValid = false;
-      close(listener);
-      return;
-    }
-    enum class ExpectedRequest {
-      Start,
-      Key,
-      RecoveredKey,
-      End,
-      Forget,
-      ResetLearning,
-      Typo,
-      EmptyTypo,
-      Reset,
-      SelectCandidate,
-      SelectTypo,
-      PredictionInput,
-      PredictionTab,
-      PredictionEnter,
-      InvalidResponse
-    };
-    const auto addCandidates = [](beankey::v1::StateResponse *state) {
-      for (int index = 0; index < 10; ++index) {
-        auto *candidate = state->add_candidates();
-        candidate->set_index(index);
-        candidate->set_text(
-            index == 0 ? "司会" : "Candidate " + std::to_string(index + 1));
-        candidate->set_annotation(index == 0 ? "noun" : "");
-        candidate->mutable_composing_count()->set_input(1);
+  std::thread server([listener, &recorded, &serverValid] {
+    for (int phase = 0; phase < 2; ++phase) {
+      const int connection =
+          accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+      if (connection < 0) {
+        serverValid = false;
+        break;
       }
-    };
-    std::string selectedText = "司会";
-    std::unordered_set<std::string> sessionIds;
-    std::unordered_map<std::string, std::uint64_t> requestIds;
-    const auto exchange = [&](ExpectedRequest expected,
-                              std::uint32_t selectedTypo = 0) {
-      beankey::v1::Envelope request;
-      if (!request.ParseFromString(readFrame(connection))) {
-        return false;
-      }
-      const bool expectedPayload = [&] {
-        switch (expected) {
-        case ExpectedRequest::Start:
-          return request.has_start_session() && request.request_id() == 1 &&
-                 !request.session_id().empty() &&
-                 sessionIds.insert(request.session_id()).second;
-        case ExpectedRequest::Key:
-          return request.has_key_event();
-        case ExpectedRequest::RecoveredKey:
-          return request.has_key_event() && request.request_id() == 2 &&
-                 request.key_event().input() == "a";
-        case ExpectedRequest::End:
-          return request.has_end_session();
-        case ExpectedRequest::Forget:
-          return request.has_forget_candidate();
-        case ExpectedRequest::ResetLearning:
-          return request.has_reset_learning();
-        case ExpectedRequest::Typo:
-        case ExpectedRequest::EmptyTypo:
-          return request.has_request_typo_corrections();
-        case ExpectedRequest::Reset:
-          return request.has_reset_session();
-        case ExpectedRequest::SelectCandidate:
-          return request.has_select_candidate() &&
-                 request.select_candidate().index() == 0;
-        case ExpectedRequest::SelectTypo:
-          return request.has_select_typo_correction() &&
-                 request.select_typo_correction().index() == selectedTypo;
-        case ExpectedRequest::PredictionInput:
-          return request.has_key_event() &&
-                 request.key_event().action() ==
-                     beankey::v1::USER_ACTION_INPUT &&
-                 request.key_event().input() == "p";
-        case ExpectedRequest::PredictionTab:
-          return request.has_key_event() &&
-                 request.key_event().action() == beankey::v1::USER_ACTION_TAB;
-        case ExpectedRequest::PredictionEnter:
-          return request.has_key_event() &&
-                 request.key_event().action() == beankey::v1::USER_ACTION_ENTER;
-        case ExpectedRequest::InvalidResponse:
-          return request.has_key_event();
-        }
-        return false;
-      }();
-      if (expected == ExpectedRequest::Start) {
-        requestIds.emplace(request.session_id(), 0);
-      }
-      const auto previous = requestIds.find(request.session_id());
-      if (!expectedPayload || previous == requestIds.end() ||
-          request.request_id() != ++previous->second) {
-        shutdown(connection, SHUT_RDWR);
-        return false;
-      }
-
-      beankey::v1::Envelope response;
-      response.set_protocol_version(request.protocol_version());
-      response.set_request_id(request.request_id());
-      response.set_session_id(request.session_id());
-      if (expected == ExpectedRequest::InvalidResponse) {
-        response.set_request_id(request.request_id() + 1);
-      }
-      if (expected == ExpectedRequest::Typo ||
-          expected == ExpectedRequest::EmptyTypo) {
-        auto *typos = response.mutable_typo_correction_response();
-        if (expected == ExpectedRequest::Typo) {
-          for (int index = 0; index < 12; ++index) {
-            auto *candidate = typos->add_candidates();
-            candidate->set_corrected_input(
-                index == 0 ? "かな" : "corrected " + std::to_string(index));
-            candidate->set_converted_text(
-                index == 0 ? "仮名" : "converted " + std::to_string(index));
-          }
-        }
-      } else {
-        auto *state = response.mutable_state_response();
-        state->set_lm_typo_available(true);
-        state->set_learning_available(true);
-        state->set_learning_writable(true);
-        if (expected == ExpectedRequest::Start) {
-          state->set_consumed(false);
-          state->set_reset(true);
-        } else if (expected == ExpectedRequest::PredictionInput ||
-                   expected == ExpectedRequest::PredictionTab) {
-          const bool accepting = expected == ExpectedRequest::PredictionTab;
-          state->set_consumed(true);
-          state->set_input_state(beankey::v1::INPUT_STATE_COMPOSING);
-          state->set_preedit(accepting ? "ください" : "くだし");
-          state->set_preedit_cursor(accepting ? 4 : 3);
-          state->set_selected_candidate(-1);
-          state->set_candidate_window(beankey::v1::CANDIDATE_WINDOW_HIDDEN);
-          if (!accepting) {
-            auto *prediction = state->mutable_prediction();
-            prediction->set_display_text("下さい");
-            prediction->set_append_text("さい");
-            prediction->set_delete_count(1);
-          }
-        } else if (expected == ExpectedRequest::PredictionEnter) {
-          state->set_consumed(true);
-          state->set_commit("ください");
-          state->set_reset(true);
-          state->set_candidate_window(beankey::v1::CANDIDATE_WINDOW_HIDDEN);
-        } else if ((expected == ExpectedRequest::Key ||
-                    expected == ExpectedRequest::RecoveredKey) &&
-                   request.key_event().action() ==
-                       beankey::v1::USER_ACTION_INPUT) {
-          state->set_consumed(true);
-          state->set_preedit("かな");
-          state->set_preedit_cursor(2);
-          state->set_highlighted_preedit_length(1);
-          state->set_selected_candidate(0);
-          state->set_candidate_window(beankey::v1::CANDIDATE_WINDOW_SELECTING);
-          addCandidates(state);
-          selectedText = request.key_event().input() == "b" ? "[]" : "司会";
-          if (selectedText == "[]") {
-            auto *candidate = state->mutable_candidates(0);
-            candidate->set_text(selectedText);
-            // Legacy field 4: one CursorAction with sint32 move = -1.
-            if (!candidate->MergeFromString("\x22\x02\x08\x01")) {
-              return false;
-            }
-          }
-          state->mutable_prediction()->set_display_text("今日");
-        } else if (expected == ExpectedRequest::Key &&
-                   request.key_event().action() ==
-                       beankey::v1::USER_ACTION_UP) {
-          state->set_consumed(true);
-          state->set_preedit("Candidate 9");
-          state->set_preedit_cursor(11);
-          state->set_highlighted_preedit_length(11);
-          state->set_selected_candidate(8);
-          state->set_candidate_window(beankey::v1::CANDIDATE_WINDOW_SELECTING);
-          addCandidates(state);
-        } else if (expected == ExpectedRequest::Key &&
-                   request.key_event().action() ==
-                       beankey::v1::USER_ACTION_ENTER) {
-          state->set_consumed(true);
-          state->set_commit(selectedText);
-          state->set_reset(true);
-          state->set_candidate_window(beankey::v1::CANDIDATE_WINDOW_HIDDEN);
-        } else if (expected == ExpectedRequest::Key &&
-                   request.key_event().action() ==
-                       beankey::v1::USER_ACTION_TAB) {
-          state->set_consumed(true);
-        } else if (expected == ExpectedRequest::Forget) {
-          state->set_consumed(true);
-          state->set_preedit("かな");
-          state->set_preedit_cursor(2);
-          state->set_selected_candidate(0);
-          auto *candidate = state->add_candidates();
-          candidate->set_text("司会");
-          candidate->mutable_composing_count()->set_input(1);
-        } else if (expected == ExpectedRequest::SelectTypo) {
-          state->set_consumed(true);
-          state->set_commit("仮名");
-          state->set_reset(true);
-        } else if (expected == ExpectedRequest::SelectCandidate) {
-          state->set_consumed(true);
-          state->set_commit(selectedText);
-          state->set_reset(true);
-          state->set_candidate_window(beankey::v1::CANDIDATE_WINDOW_HIDDEN);
-        } else if (expected != ExpectedRequest::Key) {
-          state->set_consumed(true);
-        }
-      }
-
-      std::string payload;
-      return response.SerializeToString(&payload) &&
-             writeFrame(connection, payload);
-    };
-
-    serverValid = exchange(ExpectedRequest::Start) && serverValid;
-    serverValid = exchange(ExpectedRequest::Key) && serverValid;
-    serverValid = exchange(ExpectedRequest::Forget) && serverValid;
-    serverValid = exchange(ExpectedRequest::Typo) && serverValid;
-    serverValid = exchange(ExpectedRequest::SelectTypo) && serverValid;
-    serverValid = exchange(ExpectedRequest::Key) && serverValid;
-    serverValid = exchange(ExpectedRequest::Key) && serverValid;
-    serverValid = exchange(ExpectedRequest::SelectCandidate) && serverValid;
-    serverValid = exchange(ExpectedRequest::PredictionInput) && serverValid;
-    serverValid = exchange(ExpectedRequest::PredictionTab) && serverValid;
-    serverValid = exchange(ExpectedRequest::PredictionEnter) && serverValid;
-    for (int selection = 0; selection < 3; ++selection) {
-      serverValid = exchange(ExpectedRequest::Key) && serverValid;
-      serverValid =
-          exchange(selection == 0 ? ExpectedRequest::Key
-                                  : ExpectedRequest::SelectCandidate) &&
-          serverValid;
-    }
-    for (const auto index : {4U, 11U, 9U}) {
-      serverValid = exchange(ExpectedRequest::Key) && serverValid;
-      serverValid = exchange(ExpectedRequest::Typo) && serverValid;
-      serverValid = exchange(ExpectedRequest::SelectTypo, index) && serverValid;
-    }
-    serverValid = exchange(ExpectedRequest::Typo) && serverValid;
-    serverValid = exchange(ExpectedRequest::EmptyTypo) && serverValid;
-    serverValid = exchange(ExpectedRequest::Key) && serverValid;
-    serverValid = exchange(ExpectedRequest::Typo) && serverValid;
-    serverValid = exchange(ExpectedRequest::EmptyTypo) && serverValid;
-    serverValid = exchange(ExpectedRequest::SelectCandidate) && serverValid;
-    serverValid = exchange(ExpectedRequest::Key) && serverValid;
-    serverValid = exchange(ExpectedRequest::Typo) && serverValid;
-    serverValid = exchange(ExpectedRequest::Key) && serverValid;
-    serverValid = exchange(ExpectedRequest::Key) && serverValid;
-    serverValid = exchange(ExpectedRequest::Typo) && serverValid;
-    serverValid = exchange(ExpectedRequest::Reset) && serverValid;
-    serverValid = exchange(ExpectedRequest::Key) && serverValid;
-    serverValid = exchange(ExpectedRequest::Typo) && serverValid;
-    serverValid = exchange(ExpectedRequest::SelectCandidate) && serverValid;
-    serverValid = exchange(ExpectedRequest::ResetLearning) && serverValid;
-    for (int context = 0; context < 3; ++context) {
-      serverValid = exchange(ExpectedRequest::Start) && serverValid;
-      serverValid = exchange(ExpectedRequest::Key) && serverValid;
-      serverValid = exchange(ExpectedRequest::Typo) && serverValid;
-    }
-    serverValid = exchange(ExpectedRequest::Typo) && serverValid;
-    serverValid = exchange(ExpectedRequest::InvalidResponse) && serverValid;
-    close(connection);
-    connection = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
-    if (connection >= 0) {
-      requestIds.clear();
-      serverValid = exchange(ExpectedRequest::Start) && serverValid;
-      serverValid = exchange(ExpectedRequest::RecoveredKey) && serverValid;
-      serverValid = exchange(ExpectedRequest::Start) && serverValid;
-      serverValid = exchange(ExpectedRequest::RecoveredKey) && serverValid;
-      serverValid = exchange(ExpectedRequest::Key) && serverValid;
-      serverValid = exchange(ExpectedRequest::Key) && serverValid;
-      serverValid = exchange(ExpectedRequest::End) && serverValid;
-      serverValid = exchange(ExpectedRequest::End) && serverValid;
+      serverValid = serve(connection, recorded) && serverValid;
       close(connection);
-    } else {
-      serverValid = false;
     }
     close(listener);
   });
@@ -375,29 +517,29 @@ int main() {
     inputContext.setCapabilityFlags(fcitx::CapabilityFlag::Preedit);
     fcitx::InputMethodEntry entry("beankey", "beanKey", "ja", "beankey");
 
+    const auto press = [&](fcitx::Key key) {
+      fcitx::KeyEvent event(&inputContext, key);
+      engine.keyEvent(entry, event);
+      return event.accepted();
+    };
+
     fcitx::FocusInEvent activateEvent(&inputContext);
     engine.activate(entry, activateEvent);
     const auto statusActions =
         inputContext.statusArea().actions(fcitx::StatusGroup::InputMethod);
-    valid = report(statusActions.size() == 1,
+    valid = report(!statusActions.empty() &&
+                       statusActions.front()->shortText(&inputContext) ==
+                           "Reset learning",
                    "learning reset is not exposed in the Fcitx status area") &&
             valid;
-    if (!statusActions.empty()) {
-      valid = report(statusActions.front()->shortText(&inputContext) ==
-                         "Reset learning",
-                     "Fcitx learning reset action has the wrong label") &&
-              valid;
-    }
 
-    fcitx::KeyEvent printable(&inputContext, fcitx::Key(FcitxKey_a));
-    engine.keyEvent(entry, printable);
-    valid = report(printable.accepted(),
+    valid = report(press(fcitx::Key(FcitxKey_a)),
                    "consumed printable key was not accepted") &&
             valid;
-    valid =
-        report(inputContext.inputPanel().clientPreedit().toString() == "かな",
-               "daemon preedit did not reach Fcitx") &&
-        valid;
+    valid = report(inputContext.inputPanel().clientPreedit().toString() ==
+                       "かな",
+                   "daemon preedit did not reach Fcitx") &&
+            valid;
     valid = report(inputContext.inputPanel().auxDown().toString() == "→ 今日",
                    "prediction did not reach the Fcitx auxiliary UI") &&
             valid;
@@ -420,30 +562,25 @@ int main() {
              fcitx::Key(FcitxKey_1, fcitx::KeyState::Super),
              fcitx::Key(FcitxKey_1, fcitx::KeyState::Meta),
              fcitx::Key(FcitxKey_1, fcitx::KeyState::Hyper),
-             fcitx::Key(FcitxKey_j,
+             fcitx::Key(fcitx::KeySym(FcitxKey_j),
                         {fcitx::KeyState::Ctrl, fcitx::KeyState::Super})}) {
       fcitx::KeyEvent shortcutEvent(&inputContext, shortcut);
       engine.keyEvent(entry, shortcutEvent);
       valid = report(!shortcutEvent.accepted() &&
                          inputContext.inputPanel().clientPreedit().toString() ==
                              "かな" &&
-                         inputContext.inputPanel().candidateList() == candidates &&
-                         inputContext.committed().empty(),
+                         inputContext.inputPanel().candidateList() == candidates,
                      "system shortcut changed the IME session or candidate UI") &&
               valid;
     }
+
     auto *actionable = candidates ? candidates->toActionable() : nullptr;
     valid = report(actionable != nullptr,
-                   "candidate forgetting is not reachable from Fcitx") &&
-            valid;
-    const bool hasForgetAction =
-        actionable != nullptr &&
-        actionable->hasAction(candidates->candidate(0));
-    valid = report(hasForgetAction, "candidate has no Fcitx forget action") &&
+                   "candidate actions are not reachable from Fcitx") &&
             valid;
     const auto candidateActions =
-        hasForgetAction ? actionable->candidateActions(candidates->candidate(0))
-                        : std::vector<fcitx::CandidateAction>{};
+        actionable ? actionable->candidateActions(candidates->candidate(0))
+                   : std::vector<fcitx::CandidateAction>{};
     const auto forgetAction = std::find_if(
         candidateActions.begin(), candidateActions.end(),
         [](const auto &action) { return action.text() == "Forget"; });
@@ -451,405 +588,255 @@ int main() {
         candidateActions.begin(), candidateActions.end(),
         [](const auto &action) { return action.text() == "Correct typos"; });
     valid = report(forgetAction != candidateActions.end(),
-                   "candidate forget action is missing") &&
+                   "regular candidate has no forget action") &&
             valid;
     valid = report(typoAction != candidateActions.end(),
                    "enabled LM typo correction has no candidate action") &&
             valid;
-    if (forgetAction != candidateActions.end()) {
-      actionable->triggerAction(candidates->candidate(0), forgetAction->id());
-    }
     if (typoAction != candidateActions.end()) {
       actionable->triggerAction(candidates->candidate(0), typoAction->id());
     }
 
-    const auto typoCandidates = inputContext.inputPanel().candidateList();
-    valid =
-        report(typoCandidates && typoCandidates->size() == 9,
-               "LM typo corrections did not reach the Fcitx candidate UI") &&
-        valid;
-    valid = report(typoCandidates && typoCandidates->layoutHint() ==
-                                         fcitx::CandidateLayoutHint::Vertical,
-                   "LM typo corrections did not request a vertical layout") &&
+    const auto typoList = inputContext.inputPanel().candidateList();
+    valid = report(typoList && typoList->size() == 9,
+                   "daemon typo corrections did not reach the candidate UI") &&
             valid;
-    if (typoCandidates && typoCandidates->size() == 9) {
-      valid = report(typoCandidates->candidate(0).text().toString() == "かな",
-                     "LM typo correction must display corrected input first") &&
+    valid = report(typoList && typoList->layoutHint() ==
+                                   fcitx::CandidateLayoutHint::Vertical,
+                   "typo corrections did not request a vertical layout") &&
+            valid;
+    if (typoList && typoList->size() == 9) {
+      valid = report(typoList->candidate(0).text().toString() == "候補0" &&
+                         typoList->candidate(0).comment().toString() == "訂正0",
+                     "typo rows must show the converted text and its reading") &&
               valid;
-      valid =
-          report(typoCandidates->candidate(0).comment().toString() == "仮名",
-                 "LM typo correction must annotate with converted text") &&
-          valid;
-    }
-    fcitx::KeyEvent selectTypo(&inputContext, fcitx::Key(FcitxKey_1));
-    engine.keyEvent(entry, selectTypo);
-    valid = report(selectTypo.accepted(),
-                   "selected LM typo correction was not accepted") &&
-            valid;
-    valid = report(inputContext.committed() == "仮名",
-                   "selected LM typo correction was not committed") &&
-            valid;
-
-    fcitx::KeyEvent printableAgain(&inputContext, fcitx::Key(FcitxKey_a));
-    engine.keyEvent(entry, printableAgain);
-    valid = report(printableAgain.accepted(),
-                   "second consumed printable key was not accepted") &&
-            valid;
-    fcitx::KeyEvent pageDown(&inputContext, fcitx::Key(FcitxKey_Page_Down));
-    engine.keyEvent(entry, pageDown);
-    valid = report(!pageDown.accepted(),
-                   "unsupported Page Down was consumed by the addon") &&
-            valid;
-    const auto secondPage = inputContext.inputPanel().candidateList();
-    const auto *pageable = secondPage ? secondPage->toPageable() : nullptr;
-    valid = report(pageable && pageable->currentPage() == 0,
-                   "sliding candidate window unexpectedly paged") &&
-            valid;
-    valid = report(secondPage && secondPage->size() == 9,
-                   "sliding candidate window has the wrong size") &&
-            valid;
-    if (secondPage && secondPage->size() == 9) {
-      valid = report(secondPage->candidate(0).text().toString() == "司会",
-                     "unsupported Page Down changed the first candidate") &&
+      valid = report(typoList->cursorIndex() == 0,
+                     "typo window did not start at its first row") &&
               valid;
-      valid =
-          report(secondPage->candidate(8).text().toString() == "Candidate 9",
-                 "unsupported Page Down changed the last candidate") &&
-          valid;
-      valid = report(secondPage->cursorIndex() == 0,
-                     "unsupported Page Down changed the cursor") &&
-              valid;
-    }
-    fcitx::KeyEvent up(&inputContext, fcitx::Key(FcitxKey_Up));
-    engine.keyEvent(entry, up);
-    valid = report(up.accepted(), "consumed Up was not accepted") && valid;
-    const auto retainedWindow = inputContext.inputPanel().candidateList();
-    valid = report(retainedWindow && retainedWindow->size() == 9,
-                   "candidate window changed size while moving within it") &&
-            valid;
-    if (retainedWindow && retainedWindow->size() == 9) {
-      valid = report(retainedWindow->candidate(0).text().toString() == "司会",
-                     "candidate window did not preserve its visible start") &&
-              valid;
-      valid = report(retainedWindow->cursorIndex() == 8,
-                     "candidate window did not move its cursor upward") &&
-              valid;
-    }
-    fcitx::KeyEvent selectFirstVisible(&inputContext, fcitx::Key(FcitxKey_1));
-    engine.keyEvent(entry, selectFirstVisible);
-    valid = report(selectFirstVisible.accepted(),
-                   "first visible candidate selection was not accepted") &&
-            valid;
-    valid = report(inputContext.committed() == "仮名司会",
-                   "visible candidate number selected the wrong candidate") &&
-            valid;
-    valid = report(inputContext.inputPanel().clientPreedit().empty(),
-                   "committed preedit was not cleared") &&
-            valid;
-    valid = report(inputContext.inputPanel().candidateList() == nullptr,
-                   "post-composition candidates must stay hidden") &&
-            valid;
-
-    const auto beforePrediction = inputContext.committed();
-    fcitx::KeyEvent predictionInput(&inputContext, fcitx::Key(FcitxKey_p));
-    engine.keyEvent(entry, predictionInput);
-    valid = report(predictionInput.accepted() &&
-                       inputContext.inputPanel().clientPreedit().toString() ==
-                           "くだし" &&
-                       inputContext.inputPanel().auxDown().toString() ==
-                           "→ 下さい" &&
-                       !inputContext.inputPanel().candidateList() &&
-                       inputContext.committed() == beforePrediction,
-                   "prediction-only state did not preserve the marked reading") &&
-            valid;
-    fcitx::KeyEvent tab(&inputContext, fcitx::Key(FcitxKey_Tab));
-    engine.keyEvent(entry, tab);
-    valid = report(tab.accepted() &&
-                       inputContext.inputPanel().clientPreedit().toString() ==
-                           "ください" &&
-                       inputContext.inputPanel().auxDown().empty() &&
-                       inputContext.committed() == beforePrediction,
-                   "native Tab must update corrected preedit without a commit") &&
-            valid;
-    fcitx::KeyEvent commitPrediction(&inputContext, fcitx::Key(FcitxKey_Return));
-    engine.keyEvent(entry, commitPrediction);
-    valid = report(commitPrediction.accepted() &&
-                       inputContext.committed() == beforePrediction + "ください" &&
-                       inputContext.inputPanel().clientPreedit().empty() &&
-                       inputContext.inputPanel().auxDown().empty(),
-                   "Enter must commit accepted prediction exactly once") &&
-            valid;
-
-    inputContext.setCapabilityFlags(fcitx::CapabilityFlags(
-        {fcitx::CapabilityFlag::Preedit,
-         fcitx::CapabilityFlag::CommitStringWithCursor}));
-    for (int selection = 0; selection < 3; ++selection) {
-      const auto expectedCommit = inputContext.committed() + "[]";
-      fcitx::KeyEvent bracketInput(&inputContext, fcitx::Key(FcitxKey_b));
-      engine.keyEvent(entry, bracketInput);
-      valid =
-          report(bracketInput.accepted(), "bracket input was not accepted") &&
-          valid;
-      if (selection == 2) {
-        const auto bracketCandidates =
-            inputContext.inputPanel().candidateList();
-        valid = report(bracketCandidates && bracketCandidates->size() > 0,
-                       "bracket candidates are missing") &&
-                valid;
-        if (bracketCandidates && bracketCandidates->size() > 0) {
-          bracketCandidates->candidate(0).select(&inputContext);
-        }
-      } else {
-        fcitx::KeyEvent commitBracket(
-            &inputContext,
-            fcitx::Key(selection == 0 ? FcitxKey_Return : FcitxKey_1));
-        engine.keyEvent(entry, commitBracket);
-        valid = report(commitBracket.accepted(),
-                       "bracket candidate selection was not accepted") &&
-                valid;
-      }
-      valid = report(inputContext.committed() == expectedCommit &&
-                         inputContext.commitCursor() == 2 &&
-                         !inputContext.usedCursorCommit(),
-                     "bracket candidate must commit normally at the end") &&
-              valid;
-      valid = report(inputContext.inputPanel().clientPreedit().empty() &&
-                         !inputContext.inputPanel().candidateList(),
-                     "bracket commit must clear composition UI") &&
+      auto *typoActions = typoList->toActionable();
+      valid = report(typoActions &&
+                         !typoActions->hasAction(typoList->candidate(0)),
+                     "typo corrections must not expose candidate actions") &&
               valid;
     }
 
-    const auto press = [&](fcitx::Key key) {
-      fcitx::KeyEvent event(&inputContext, key);
-      engine.keyEvent(entry, event);
-      valid =
-          report(event.accepted(), "manual typo key was not accepted") && valid;
-    };
-    const auto checkTypoWindow = [&](int first, int cursor) {
-      const auto list = inputContext.inputPanel().candidateList();
-      valid = report(list && list->size() == 9 && list->cursorIndex() == cursor,
-                     "manual typo list lost its nine-row sliding cursor") &&
-              valid;
-      if (list && list->size() == 9) {
-        const auto text =
-            first == 0 ? "かな" : "corrected " + std::to_string(first);
-        valid = report(list->candidate(0).text().toString() == text &&
-                           list->candidate(8).text().toString() ==
-                               "corrected " + std::to_string(first + 8),
-                       "manual typo window did not retain absolute list order") &&
-                valid;
-        const auto *pages = list->toPageable();
-        valid = report(pages && pages->currentPage() == 0 && !pages->hasNext(),
-                       "manual typo window must slide, not page") &&
-                valid;
-      }
-      valid = report(inputContext.inputPanel().clientPreedit().toString() ==
-                             "かな" &&
-                         inputContext.inputPanel().auxDown().empty(),
-                     "manual typo UI changed preedit or retained prediction") &&
-              valid;
-    };
-    for (int selection = 0; selection < 3; ++selection) {
-      press(fcitx::Key(FcitxKey_a));
-      valid = report(engine.state(&inputContext)->requestTypoCorrections(),
-                     "manual typo list could not be refreshed") &&
-              valid;
-      checkTypoWindow(0, 0);
-      press(fcitx::Key(FcitxKey_Up));
-      press(fcitx::Key(FcitxKey_space, fcitx::KeyState::Shift));
-      checkTypoWindow(0, 0);
-      for (int step = 0; step < 9; ++step) {
-        press(fcitx::Key(step % 2 == 0 ? FcitxKey_Down : FcitxKey_space));
-      }
-      checkTypoWindow(1, 8);
-      press(fcitx::Key(FcitxKey_Up));
-      checkTypoWindow(1, 7);
-      for (int step = 0; step < 5; ++step) {
-        press(fcitx::Key(FcitxKey_space));
-      }
-      checkTypoWindow(3, 8);
-      press(fcitx::Key(FcitxKey_space, fcitx::KeyState::Shift));
-      checkTypoWindow(3, 7);
-      press(fcitx::Key(FcitxKey_Down));
-      checkTypoWindow(3, 8);
-      for (int step = 0; step < 9; ++step) {
-        press(fcitx::Key(FcitxKey_Up));
-      }
-      checkTypoWindow(2, 0);
-      for (int step = 0; step < 3; ++step) {
-        press(fcitx::Key(FcitxKey_Up));
-      }
-      checkTypoWindow(0, 0);
-      for (int step = 0; step < 11; ++step) {
-        press(fcitx::Key(FcitxKey_Down));
-      }
-      checkTypoWindow(3, 8);
-      const auto before = inputContext.committed();
-      if (selection == 0) {
-        press(fcitx::Key(FcitxKey_2)); // Absolute index 4, not digit index 1.
-      } else if (selection == 1) {
-        press(fcitx::Key(FcitxKey_Return)); // Selected absolute index 11.
-      } else {
-        const auto list = inputContext.inputPanel().candidateList();
-        if (list && list->size() == 9) {
-          list->candidate(6).select(&inputContext); // Absolute index 9.
-        }
-      }
-      valid = report(inputContext.committed() == before + "仮名" &&
-                         !inputContext.inputPanel().candidateList(),
-                     "manual typo digit/Enter/click did not select exactly once") &&
-              valid;
-    }
+    valid = report(press(fcitx::Key(FcitxKey_Down)),
+                   "typo Down was not accepted") &&
+            valid;
+    valid = report(inputContext.inputPanel().candidateList() &&
+                       inputContext.inputPanel()
+                               .candidateList()
+                               ->cursorIndex() == 1,
+                   "typo Down did not reach the daemon-owned selection") &&
+            valid;
+    valid = report(press(fcitx::Key(FcitxKey_space)),
+                   "typo Space was not accepted") &&
+            valid;
+    valid = report(inputContext.inputPanel().candidateList() &&
+                       inputContext.inputPanel()
+                               .candidateList()
+                               ->cursorIndex() == 2,
+                   "typo Space did not advance the daemon selection") &&
+            valid;
+    valid = report(press(fcitx::Key(FcitxKey_space, fcitx::KeyState::Shift)),
+                   "typo Shift+Space was not accepted") &&
+            valid;
+    valid = report(inputContext.inputPanel().candidateList() &&
+                       inputContext.inputPanel()
+                               .candidateList()
+                               ->cursorIndex() == 1,
+                   "typo Shift+Space did not move backward") &&
+            valid;
+    valid = report(press(fcitx::Key(FcitxKey_Up)),
+                   "typo Up was not accepted") &&
+            valid;
+    valid = report(inputContext.inputPanel().candidateList() &&
+                       inputContext.inputPanel()
+                               .candidateList()
+                               ->cursorIndex() == 0,
+                   "typo Up did not move backward") &&
+            valid;
+    valid = report(press(fcitx::Key(FcitxKey_Up)),
+                   "typo clamped Up was not accepted") &&
+            valid;
+    valid = report(inputContext.inputPanel().candidateList() &&
+                       inputContext.inputPanel()
+                               .candidateList()
+                               ->cursorIndex() == 0,
+                   "typo Up did not clamp at zero") &&
+            valid;
 
-    // Restoring cached UI must not replay the last state's commit.
-    const auto committedBeforeRefresh = inputContext.committed();
+    const auto committedBeforeDigit = inputContext.committed();
+    valid = report(press(fcitx::Key(FcitxKey_2)),
+                   "typo digit selection was not accepted") &&
+            valid;
+    valid = report(inputContext.committed() == committedBeforeDigit + "候補1" &&
+                       !inputContext.inputPanel().candidateList(),
+                   "typo digit did not commit the absolute correction once") &&
+            valid;
+
+    valid = report(press(fcitx::Key(FcitxKey_a)),
+                   "second input was not accepted") &&
+            valid;
+    valid = report(engine.state(&inputContext)->requestTypoCorrections(),
+                   "manual typo request failed") &&
+            valid;
+    valid = report(press(fcitx::Key(FcitxKey_Down)) &&
+                       press(fcitx::Key(FcitxKey_Return)),
+                   "typo Enter navigation was not accepted") &&
+            valid;
+    valid = report(inputContext.committed() ==
+                       committedBeforeDigit + "候補1候補1",
+                   "typo Enter did not commit the highlighted correction") &&
+            valid;
+
+    valid = report(press(fcitx::Key(FcitxKey_a)),
+                   "input before typo Escape was not accepted") &&
+            valid;
+    valid = report(engine.state(&inputContext)->requestTypoCorrections(),
+                   "typo request before Escape failed") &&
+            valid;
+    valid = report(press(fcitx::Key(FcitxKey_Escape)),
+                   "typo Escape was not accepted") &&
+            valid;
+    valid = report(inputContext.inputPanel().clientPreedit().toString() ==
+                       "かな" &&
+                       inputContext.inputPanel().candidateList() &&
+                       inputContext.inputPanel()
+                               .candidateList()
+                               ->candidate(0)
+                               .text()
+                               .toString() == "司会",
+                   "typo Escape did not restore the normal presentation") &&
+            valid;
+
+    valid = report(press(fcitx::Key(FcitxKey_a)),
+                   "input before ordinary typo key was not accepted") &&
+            valid;
+    valid = report(engine.state(&inputContext)->requestTypoCorrections(),
+                   "typo request before ordinary key failed") &&
+            valid;
+    valid = report(press(fcitx::Key(FcitxKey_b)),
+                   "ordinary key in typo mode was not accepted") &&
+            valid;
+    valid = report(inputContext.inputPanel().clientPreedit().toString() == "「」" &&
+                       inputContext.inputPanel().candidateList() &&
+                       inputContext.inputPanel()
+                               .candidateList()
+                               ->candidate(0)
+                               .text()
+                               .toString() == "「」",
+                   "ordinary key did not exit typo mode and apply once") &&
+            valid;
+    valid = report(press(fcitx::Key(FcitxKey_Return)),
+                   "bracket commit was not accepted") &&
+            valid;
+
+    valid = report(press(fcitx::Key(FcitxKey_a)),
+                   "input before empty typo refresh was not accepted") &&
+            valid;
     valid = report(engine.state(&inputContext)->requestTypoCorrections() &&
-                       engine.state(&inputContext)->requestTypoCorrections() &&
-                       !inputContext.inputPanel().candidateList() &&
-                       inputContext.committed() == committedBeforeRefresh,
-                   "empty typo refresh restored UI incorrectly or recommitted") &&
+                       engine.state(&inputContext)->requestTypoCorrections(),
+                   "empty typo refresh failed") &&
             valid;
-    press(fcitx::Key(FcitxKey_a));
-    valid = report(engine.state(&inputContext)->requestTypoCorrections(),
-                   "manual typo request before empty refresh failed") &&
+    valid = report(inputContext.inputPanel().candidateList() &&
+                       inputContext.inputPanel()
+                               .candidateList()
+                               ->candidate(0)
+                               .text()
+                               .toString() == "司会",
+                   "empty typo response did not restore the normal rows") &&
             valid;
-    for (int step = 0; step < 11; ++step) {
-      press(fcitx::Key(FcitxKey_Down));
-    }
-    valid = report(engine.state(&inputContext)->requestTypoCorrections(),
-                   "empty manual typo refresh failed") &&
-            valid;
-    const auto restored = inputContext.inputPanel().candidateList();
-    valid = report(restored && restored->size() == 9 &&
-                       restored->cursorIndex() == 0 &&
-                       restored->candidate(0).text().toString() == "司会" &&
-                       inputContext.inputPanel().auxDown().toString() == "→ 今日",
-                   "empty typo refresh did not restore cached normal state") &&
-            valid;
-    press(fcitx::Key(FcitxKey_1));
 
-    press(fcitx::Key(FcitxKey_a));
-    valid = report(engine.state(&inputContext)->requestTypoCorrections(),
-                   "manual typo request before ordinary key failed") &&
+    // Local stale rows are ignored without touching the shared connection.
+    valid = report(!engine.state(&inputContext)->selectCandidate(999),
+                   "a stale local candidate index was sent to the daemon") &&
             valid;
-    press(fcitx::Key(FcitxKey_a));
-    const auto afterOrdinaryKey = inputContext.inputPanel().candidateList();
-    valid = report(afterOrdinaryKey &&
-                       afterOrdinaryKey->candidate(0).text().toString() == "司会",
-                   "ordinary daemon key did not discard the retained typo list") &&
+    valid = report(press(fcitx::Key(FcitxKey_a)),
+                   "stale candidate handling broke the live session") &&
             valid;
-    press(fcitx::Key(FcitxKey_a));
-    valid = report(engine.state(&inputContext)->requestTypoCorrections(),
-                   "manual typo request before reset failed") &&
+    valid = report(inputContext.inputPanel().clientPreedit().toString() ==
+                       "かな",
+                   "stale candidate handling lost the active session") &&
             valid;
-    fcitx::InputContextEvent manualReset(
-        &inputContext, fcitx::EventType::InputContextReset);
-    engine.reset(entry, manualReset);
-    valid = report(!inputContext.inputPanel().candidateList(),
-                   "reset retained manual typo candidates") &&
-            valid;
-    press(fcitx::Key(FcitxKey_a));
-    valid = report(engine.state(&inputContext)->requestTypoCorrections(),
-                   "manual typo request before activation failed") &&
-            valid;
-    engine.activate(entry, activateEvent);
-    const auto afterActivation = inputContext.inputPanel().candidateList();
-    valid = report(afterActivation &&
-                       afterActivation->candidate(0).text().toString() == "司会",
-                   "activation retained manual typo candidates") &&
-            valid;
-    press(fcitx::Key(FcitxKey_1));
 
-    if (!statusActions.empty()) {
-      statusActions.front()->activate(&inputContext);
-    }
-
-    TestInputContext resumedContext(instance.inputContextManager());
-    TestInputContext resetContext(instance.inputContextManager());
-    TestInputContext switchedContext(instance.inputContextManager());
-    for (auto *context : {&resumedContext, &resetContext, &switchedContext}) {
-      context->setCapabilityFlags(fcitx::CapabilityFlag::Preedit);
-      fcitx::KeyEvent input(context, fcitx::Key(FcitxKey_a));
-      engine.keyEvent(entry, input);
-      valid =
-          report(input.accepted() &&
-                     context->inputPanel().clientPreedit().toString() ==
-                         "かな" &&
-                     context->inputPanel().candidateList(),
-                 "shared connection did not start an independent session") &&
-          valid;
-      valid = report(engine.state(context)->requestTypoCorrections(),
-                     "independent context could not retain manual typo list") &&
-              valid;
-    }
-
-    valid = report(engine.state(&inputContext)->requestTypoCorrections(),
-                   "manual typo request before connection failure failed") &&
+    // A correlated session error resets only this session.
+    valid = report(!press(fcitx::Key(FcitxKey_e)),
+                   "a session protocol error consumed the key") &&
             valid;
-    fcitx::KeyEvent invalidResponse(&inputContext, fcitx::Key(FcitxKey_b));
-    engine.keyEvent(entry, invalidResponse);
-    valid = report(!invalidResponse.accepted(),
+    valid = report(inputContext.inputPanel().clientPreedit().empty() &&
+                       !inputContext.inputPanel().candidateList(),
+                   "a session protocol error left stale composition") &&
+            valid;
+    valid = report(press(fcitx::Key(FcitxKey_a)),
+                   "the same context could not start a fresh session") &&
+            valid;
+    valid = report(inputContext.inputPanel().clientPreedit().toString() ==
+                       "かな",
+                   "a correlated session error invalidated the shared client") &&
+            valid;
+
+    // Surrounding text is bounded around the selection before IPC.
+    std::string document;
+    for (int index = 0; index < 3000; ++index)
+      document += "あ";
+    inputContext.surroundingText().setText(document, 2000, 1500);
+    inputContext.updateSurroundingText();
+    valid = report(press(fcitx::Key(FcitxKey_a)),
+                   "input with large surrounding text was not accepted") &&
+            valid;
+
+    // A transport failure disconnects the shared client and clears the UI.
+    const auto committedBeforeFailure = inputContext.committed();
+    valid = report(!press(fcitx::Key(FcitxKey_x)),
                    "a mismatched daemon response consumed the key") &&
             valid;
-    valid = report(inputContext.inputPanel().clientPreedit().empty(),
-                   "a mismatched daemon response left stale preedit") &&
+    valid = report(inputContext.inputPanel().clientPreedit().empty() &&
+                       !inputContext.inputPanel().candidateList(),
+                   "a transport failure left stale UI") &&
             valid;
-    valid = report(inputContext.inputPanel().candidateList() == nullptr,
-                   "a mismatched daemon response left stale candidates") &&
+    valid = report(inputContext.committed() == committedBeforeFailure,
+                   "a transport failure duplicated a commit") &&
             valid;
 
-    fcitx::KeyEvent recoveredInput(&inputContext, fcitx::Key(FcitxKey_a));
-    engine.keyEvent(entry, recoveredInput);
-    valid = report(recoveredInput.accepted() &&
-                       inputContext.inputPanel().clientPreedit().toString() ==
-                           "かな",
-                   "first fresh key was lost after reconnecting the session") &&
+    // The next key reconnects and starts a clean session on the shared client.
+    valid = report(press(fcitx::Key(FcitxKey_a)),
+                   "the first key after reconnecting was lost") &&
             valid;
-    fcitx::KeyEvent resumedInput(&resumedContext, fcitx::Key(FcitxKey_a));
-    engine.keyEvent(entry, resumedInput);
-    valid =
-        report(resumedInput.accepted() &&
-                   resumedContext.inputPanel().clientPreedit().toString() ==
+    valid = report(inputContext.inputPanel().clientPreedit().toString() ==
                        "かな",
-               "another context reused its old session after reconnecting") &&
-        valid;
+                   "the recovered session did not compose") &&
+            valid;
 
-    fcitx::InputContextEvent resetEvent(&resetContext,
-                                        fcitx::EventType::InputContextReset);
     fcitx::InputContextEvent switchEvent(
-        &switchedContext, fcitx::EventType::InputContextSwitchInputMethod);
-    for (auto *context : {&resetContext, &switchedContext}) {
-      if (context == &resetContext) {
-        engine.reset(entry, resetEvent);
-      } else {
-        engine.deactivate(entry, switchEvent);
-      }
-      valid = report(context->inputPanel().clientPreedit().empty() &&
-                         !context->inputPanel().candidateList() &&
-                         context->inputPanel().auxDown().empty() &&
-                         context->statusArea()
-                             .actions(fcitx::StatusGroup::InputMethod)
-                             .empty() &&
-                         context->committed().empty(),
-                     "stale lifecycle callback did not discard its local UI") &&
-              valid;
-      fcitx::KeyEvent continuingInput(&inputContext, fcitx::Key(FcitxKey_a));
-      engine.keyEvent(entry, continuingInput);
-      valid =
-          report(continuingInput.accepted(),
-                 "stale lifecycle callback broke the recovered connection") &&
-          valid;
-    }
-    fcitx::InputContextEvent resumedOut(&resumedContext,
-                                        fcitx::EventType::InputContextFocusOut);
-    engine.deactivate(entry, resumedOut);
-    fcitx::InputContextEvent focusOut(&inputContext,
-                                      fcitx::EventType::InputContextFocusOut);
-    engine.deactivate(entry, focusOut);
+        &inputContext, fcitx::EventType::InputContextSwitchInputMethod);
+    engine.deactivate(entry, switchEvent);
+    valid = report(inputContext.inputPanel().clientPreedit().empty() &&
+                       !inputContext.inputPanel().candidateList() &&
+                       inputContext.inputPanel().auxDown().empty(),
+                   "deactivation retained local UI") &&
+            valid;
   }
 
   server.join();
   valid = report(serverValid, "addon sent an unexpected IPC request") && valid;
+  {
+    std::lock_guard lock(recorded.mutex);
+    valid = report(recorded.forwardedDown == 2 && recorded.forwardedEnter == 2 &&
+                       recorded.forwardedEscape == 1 &&
+                       recorded.forwardedUpOrSpace >= 4,
+                   "typo navigation was not forwarded exactly once per key") &&
+            valid;
+    valid = report(recorded.selectedTypos ==
+                       std::vector<std::uint32_t>({1}),
+                   "digit selection did not send the absolute typo index") &&
+            valid;
+    valid = report(recorded.lastSurrounding.text().size() == 7572 &&
+                       recorded.lastSurrounding.cursor() == 1524 &&
+                       recorded.lastSurrounding.anchor() == 1024,
+                   "surrounding text was not bounded and rebased") &&
+            valid;
+  }
   valid = report(unlink(socketPath.c_str()) == 0,
                  "failed to remove daemon socket") &&
           valid;

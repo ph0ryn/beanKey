@@ -7,7 +7,7 @@ namespace beankey::macos {
 NSString *string(const std::string &utf8);
 std::optional<NSUInteger> utf16Offset(NSString *text, NSUInteger scalar);
 std::optional<NSUInteger> scalarOffset(NSString *text, NSUInteger utf16);
-v1::SurroundingText surroundingText(id<IMKTextInput> client);
-bool applyText(const v1::StateResponse &state, id<IMKTextInput> client,
+v2::SurroundingText surroundingText(id<IMKTextInput> client);
+bool applyText(const v2::StateResponse &state, id<IMKTextInput> client,
                bool previousMarked);
 } // namespace beankey::macos

@@ -13,6 +13,10 @@
 #include <unistd.h>
 #include <vector>
 
+using beankey::v2::Envelope;
+using beankey::v2::Request;
+using beankey::v2::Response;
+
 static void require(bool value, const char *message) {
   if (!value) {
     std::cerr << message << '\n';
@@ -177,7 +181,7 @@ static bool transfer(int socket, void *buffer, size_t size, bool writing) {
   return true;
 }
 
-static bool readFrame(int socket, beankey::v1::Envelope &envelope) {
+static bool readFrame(int socket, Envelope &envelope) {
   uint32_t size = 0;
   for (unsigned shift = 0; shift <= 28; shift += 7) {
     uint8_t byte;
@@ -194,7 +198,7 @@ static bool readFrame(int socket, beankey::v1::Envelope &envelope) {
   return false;
 }
 
-static void writeFrame(int socket, const beankey::v1::Envelope &envelope) {
+static void writeFrame(int socket, const Envelope &envelope) {
   std::string payload = envelope.SerializeAsString();
   uint32_t size = payload.size();
   do {
@@ -208,44 +212,84 @@ static void writeFrame(int socket, const beankey::v1::Envelope &envelope) {
           "write frame");
 }
 
-static void serve(int socket,
-                  std::vector<beankey::v1::Envelope> &requests) {
-  using namespace beankey;
+static Envelope responseFor(const Envelope &request) {
+  Envelope response;
+  response.set_protocol_version(beankey::Client::kProtocolVersion);
+  response.set_request_id(request.request_id());
+  response.set_session_id(request.session_id());
+  return response;
+}
+
+static void addCandidate(beankey::v2::StateResponse *state,
+                         const std::string &text) {
+  state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_SELECTING);
+  state->set_selected_candidate(0);
+  auto *candidate = state->add_candidates();
+  candidate->set_text(text);
+  candidate->set_index(0);
+  candidate->set_is_regular(true);
+}
+
+static void serve(int socket, std::vector<Envelope> &requests) {
   std::map<std::string, std::string> preedits;
-  v1::Envelope request;
+  Envelope request;
   while (readFrame(socket, request)) {
     requests.push_back(request);
-    v1::Envelope response;
-    response.set_protocol_version(1);
-    response.set_request_id(request.request_id());
-    response.set_session_id(request.session_id());
-    auto *state = response.mutable_state_response();
-    state->set_consumed(true);
-    state->set_selected_candidate(-1);
-    state->set_candidate_window(v1::CANDIDATE_WINDOW_HIDDEN);
+    require(request.body_case() == Envelope::kRequest,
+            "client must only send requests");
+    const auto &body = request.request();
+    auto response = responseFor(request);
+    auto *responseBody = response.mutable_response();
+    if (body.payload_case() == Request::kKeyEvent &&
+        body.key_event().input() == "e") {
+      // A correlated session protocol error.
+      responseBody->mutable_protocol_error()->set_code(
+          beankey::v2::ProtocolError::CODE_INVALID_PAYLOAD);
+      responseBody->mutable_protocol_error()->set_message("session error");
+      writeFrame(socket, response);
+      continue;
+    }
+    auto *state = responseBody->mutable_state_response();
+    state->set_lm_typo_available(true);
+    state->set_learning_writable(true);
     auto &preedit = preedits[request.session_id()];
     const bool mismatch =
-        request.has_key_event() && request.key_event().text() == "x";
+        body.payload_case() == Request::kKeyEvent &&
+        body.key_event().input() == "x";
+    const bool ends = body.payload_case() == Request::kEndSession;
     const bool commits =
-        request.has_select_candidate() || request.has_commit_composition() ||
-        (request.has_key_event() &&
-         request.key_event().action() == v1::USER_ACTION_ENTER);
+        body.payload_case() == Request::kSelectCandidate ||
+        body.payload_case() == Request::kCommitComposition || ends ||
+        (body.payload_case() == Request::kKeyEvent &&
+         body.key_event().action() == beankey::v2::USER_ACTION_ENTER);
     if (mismatch) {
       // Force the transport to reject this response and disconnect.
       response.set_request_id(request.request_id() + 1);
-    } else if (commits) {
+    } else if (ends) {
+      state->set_consumed(!preedit.empty());
       state->set_commit(preedit);
+      state->set_reset(true);
+      state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
       preedit.clear();
-    } else if (request.has_key_event() &&
-               request.key_event().action() == v1::USER_ACTION_INPUT) {
-      preedit = request.key_event().input() == "b" ? "b" : "仮名😀";
+    } else if (commits) {
+      state->set_consumed(true);
+      state->set_commit(preedit);
+      state->set_reset(true);
+      state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+      preedit.clear();
+    } else if (body.payload_case() == Request::kKeyEvent &&
+               body.key_event().action() == beankey::v2::USER_ACTION_INPUT) {
+      state->set_consumed(true);
+      const auto input = body.key_event().input();
+      preedit = (input == "b" || input == "c") ? input : "仮名😀";
+    } else if (body.payload_case() == Request::kStartSession) {
+      state->set_consumed(false);
+      state->set_reset(true);
+    } else {
+      state->set_consumed(true);
     }
     if (!preedit.empty()) {
-      state->set_candidate_window(v1::CANDIDATE_WINDOW_SELECTING);
-      state->set_selected_candidate(0);
-      auto *candidate = state->add_candidates();
-      candidate->set_text(preedit);
-      candidate->set_index(0);
+      addCandidate(state, preedit);
     }
     state->set_preedit(preedit);
     state->set_preedit_cursor(preedit == "仮名😀" ? 3
@@ -271,12 +315,11 @@ static void offsetsTest() {
           "Reject out of range scalar offsets");
 }
 
-static void sessionTest() {
-  using namespace beankey;
-  std::array<char, 64> pattern{};
-  std::strcpy(pattern.data(), "/private/tmp/beankey-macos-headless.XXXXXX");
+static int createListener(std::array<char, 64> &pattern,
+                          const char *name, std::string &path) {
+  std::strcpy(pattern.data(), name);
   require(mkdtemp(pattern.data()) != nullptr, "temporary socket directory");
-  const std::string path = std::string(pattern.data()) + "/test.sock";
+  path = std::string(pattern.data()) + "/test.sock";
   const int listener = socket(AF_UNIX, SOCK_STREAM, 0);
   sockaddr_un address{};
   address.sun_family = AF_UNIX;
@@ -286,18 +329,28 @@ static void sessionTest() {
                    sizeof(address)) == 0 &&
               listen(listener, 1) == 0,
           "listen");
-  std::array<std::vector<v1::Envelope>, 2> requests;
+  return listener;
+}
+
+static void sessionTest() {
+  std::array<char, 64> pattern{};
+  std::string path;
+  const int listener =
+      createListener(pattern, "/private/tmp/beankey-macos-headless.XXXXXX",
+                     path);
+  std::array<std::vector<Envelope>, 2> requests;
   std::thread server([listener, &requests] {
     for (auto &received : requests) {
-      const int socket = accept(listener, nullptr, nullptr);
-      require(socket >= 0, "accept");
-      serve(socket, received);
+      const int connection = accept(listener, nullptr, nullptr);
+      require(connection >= 0, "accept");
+      serve(connection, received);
     }
     close(listener);
   });
   BKDaemonConnection *connection =
-      [[BKDaemonConnection alloc] initWithSocketPath:macos::string(path)
-                                            launcher:^{
+      [[BKDaemonConnection alloc] initWithSocketPath:beankey::macos::string(path)
+                                            launcher:^BOOL {
+                                              return YES;
                                             }];
   waitReady(connection);
   BKInputSession *session =
@@ -305,12 +358,12 @@ static void sessionTest() {
   BKHeadlessTextClient *client = [[BKHeadlessTextClient alloc] init];
   client.documentText = @"前😀後";
   client.selection = NSMakeRange(4, 0);
-  const auto surrounding = macos::surroundingText(client);
+  const auto surrounding = beankey::macos::surroundingText(client);
   require(surrounding.available() && surrounding.text() == "前😀後" &&
               surrounding.anchor() == 3 && surrounding.cursor() == 3,
           "surrounding text uses scalar offsets at the caret");
   client.selection = NSMakeRange(3, 0);
-  const auto selected = macos::surroundingText(client);
+  const auto selected = beankey::macos::surroundingText(client);
   require(selected.anchor() == 2 && selected.cursor() == 2,
           "surrounding text converts a UTF-16 caret after an emoji");
   client.selection = NSMakeRange(4, 0);
@@ -355,37 +408,47 @@ static void sessionTest() {
 
   require(requests[0].size() == 6, "first connection sends six requests");
   const auto &start = requests[0][0];
-  require(start.has_start_session() && start.request_id() == 1 &&
-              start.start_session().surrounding_text().available() &&
-              start.start_session().surrounding_text().text() == "前😀後" &&
-              start.start_session().surrounding_text().anchor() == 3 &&
-              start.start_session().surrounding_text().cursor() == 3,
+  require(start.body_case() == Envelope::kRequest &&
+              start.request().payload_case() == Request::kStartSession &&
+              start.request_id() == 1 &&
+              start.request().start_session().surrounding_text().available() &&
+              start.request().start_session().surrounding_text().text() ==
+                  "前😀後" &&
+              start.request().start_session().surrounding_text().anchor() == 3 &&
+              start.request().start_session().surrounding_text().cursor() == 3,
           "start session carries scalar surrounding text");
-  require(requests[0][1].has_key_event() &&
-              requests[0][1].key_event().input() == "a" &&
-              requests[0][1].key_event().surrounding_text().available() &&
-              requests[0][2].has_select_candidate() &&
-              requests[0][2].select_candidate().index() == 0 &&
-              requests[0][3].has_key_event() &&
-              requests[0][4].has_commit_composition() &&
-              requests[0][5].has_key_event() &&
-              requests[0][5].key_event().input() == "x",
+  require(requests[0][1].request().payload_case() == Request::kKeyEvent &&
+              requests[0][1].request().key_event().input() == "a" &&
+              requests[0][1]
+                  .request()
+                  .key_event()
+                  .surrounding_text()
+                  .available() &&
+              requests[0][2].request().payload_case() ==
+                  Request::kSelectCandidate &&
+              requests[0][2].request().select_candidate().index() == 0 &&
+              requests[0][3].request().payload_case() == Request::kKeyEvent &&
+              requests[0][4].request().payload_case() ==
+                  Request::kCommitComposition &&
+              requests[0][5].request().payload_case() == Request::kKeyEvent &&
+              requests[0][5].request().key_event().input() == "x",
           "wire order covers key input, selection, commit and failure");
   for (std::size_t i = 0; i < requests[0].size(); ++i)
     require(requests[0][i].session_id() == start.session_id() &&
                 requests[0][i].request_id() == i + 1,
             "first connection request IDs are ordered");
 
-  require(requests[1].size() == 4, "replacement connection sends four requests");
+  require(requests[1].size() == 3, "replacement connection sends three requests");
   const auto &restart = requests[1][0];
-  require(restart.has_start_session() && restart.request_id() == 1 &&
+  require(restart.request().payload_case() == Request::kStartSession &&
+              restart.request_id() == 1 &&
               restart.session_id() != start.session_id(),
           "recovery starts a new session with a fresh request sequence");
-  require(requests[1][1].has_key_event() &&
-              requests[1][1].key_event().input() == "b" &&
-              requests[1][2].has_commit_composition() &&
-              requests[1][3].has_end_session(),
-          "recovered session forwards input, commit and end session");
+  require(requests[1][1].request().payload_case() == Request::kKeyEvent &&
+              requests[1][1].request().key_event().input() == "b" &&
+              requests[1][2].request().payload_case() == Request::kEndSession &&
+              requests[1][2].request().end_session().commit_composition(),
+          "teardown commits and ends the recovered session in one request");
   for (std::size_t i = 0; i < requests[1].size(); ++i)
     require(requests[1][i].session_id() == restart.session_id() &&
                 requests[1][i].request_id() == i + 1,
@@ -395,10 +458,90 @@ static void sessionTest() {
           "remove headless socket directory");
 }
 
+static void sharedConnectionIsolationTest() {
+  std::array<char, 64> pattern{};
+  std::string path;
+  const int listener =
+      createListener(pattern, "/private/tmp/beankey-macos-isolation.XXXXXX",
+                     path);
+  std::vector<Envelope> requests;
+  std::thread server([listener, &requests] {
+    const int connection = accept(listener, nullptr, nullptr);
+    require(connection >= 0, "isolation accept");
+    serve(connection, requests);
+    close(listener);
+  });
+  BKDaemonConnection *connection =
+      [[BKDaemonConnection alloc] initWithSocketPath:beankey::macos::string(path)
+                                            launcher:^BOOL {
+                                              return YES;
+                                            }];
+  waitReady(connection);
+  BKInputSession *first =
+      [[BKInputSession alloc] initWithConnection:connection];
+  BKInputSession *second =
+      [[BKInputSession alloc] initWithConnection:connection];
+  BKHeadlessTextClient *firstClient = [[BKHeadlessTextClient alloc] init];
+  BKHeadlessTextClient *secondClient = [[BKHeadlessTextClient alloc] init];
+  require([first handleEvent:key(kVK_ANSI_A, @"a")
+                      client:(id<IMKTextInput>)firstClient] &&
+              [second handleEvent:key(kVK_ANSI_A, @"a")
+                           client:(id<IMKTextInput>)secondClient] &&
+              firstClient.hasMarkedText && secondClient.hasMarkedText,
+          "two sessions share one connection");
+  require(![first handleEvent:key(kVK_ANSI_E, @"e")
+                       client:(id<IMKTextInput>)firstClient],
+          "a correlated protocol error returns the key");
+  require(!firstClient.hasMarkedText && connection.ready,
+          "a correlated protocol error must not drop the shared connection");
+  require([second handleEvent:key(kVK_ANSI_B, @"b")
+                        client:(id<IMKTextInput>)secondClient] &&
+              secondClient.hasMarkedText,
+          "the other session keeps using the shared connection");
+  require([first handleEvent:key(kVK_ANSI_C, @"c")
+                       client:(id<IMKTextInput>)firstClient] &&
+              firstClient.hasMarkedText,
+          "the failed session starts a fresh session on the same connection");
+  [second deactivate:(id<IMKTextInput>)secondClient];
+  [first deactivate:(id<IMKTextInput>)firstClient];
+  require([secondClient.documentText isEqualToString:@"b"] &&
+              ![secondClient hasMarkedText] &&
+              [firstClient.documentText isEqualToString:@"c"] &&
+              ![firstClient hasMarkedText],
+          "each session commits only its own composition");
+  [connection disconnect];
+  server.join();
+
+  // Start, key, Start, key, failed key, key, Start, key, End, End.
+  require(requests.size() == 10, "isolation request count changed");
+  const auto &firstStart = requests[0];
+  const auto &secondStart = requests[2];
+  const auto &restart = requests[6];
+  require(firstStart.session_id() != secondStart.session_id() &&
+              restart.request().payload_case() == Request::kStartSession &&
+              restart.session_id() != firstStart.session_id() &&
+              restart.request_id() == 1,
+          "the failed session restarts with a fresh session ID");
+  require(requests[4].request().payload_case() == Request::kKeyEvent &&
+              requests[4].request().key_event().input() == "e" &&
+              requests[5].request().payload_case() == Request::kKeyEvent &&
+              requests[5].session_id() == secondStart.session_id(),
+          "the shared connection continued after the correlated error");
+  require(requests[8].request().payload_case() == Request::kEndSession &&
+              requests[8].session_id() == secondStart.session_id() &&
+              requests[9].request().payload_case() == Request::kEndSession &&
+              requests[9].session_id() == restart.session_id(),
+          "lifecycle teardown used the single commit+end request");
+
+  require(unlink(path.c_str()) == 0 && rmdir(pattern.data()) == 0,
+          "remove isolation socket directory");
+}
+
 int main() {
   @autoreleasepool {
     offsetsTest();
     sessionTest();
+    sharedConnectionIsolationTest();
   }
   return 0;
 }

@@ -33,8 +33,9 @@
 namespace fcitx {
 namespace {
 
-constexpr std::uint32_t kProtocolVersion = 1;
 constexpr std::uint32_t kCandidatePageSize = 9;
+// Maximum Unicode scalar values kept on either side of the selection.
+constexpr std::size_t kSurroundingWindow = 1024;
 
 std::atomic<std::uint64_t> nextSessionId{1};
 
@@ -132,26 +133,6 @@ private:
   BeanKeyState *state_;
 };
 
-class BeanKeyTypoCorrectionWord final : public CandidateWord {
-public:
-  BeanKeyTypoCorrectionWord(std::uint32_t index, std::string correctedInput,
-                            std::string convertedText, BeanKeyState *state)
-      : CandidateWord(Text(std::move(correctedInput))), index_(index),
-        state_(state) {
-    setComment(Text(std::move(convertedText)));
-  }
-
-  void select(InputContext *) const override {
-    state_->selectTypoCorrection(index_);
-  }
-
-  std::uint32_t index() const { return index_; }
-
-private:
-  std::uint32_t index_;
-  BeanKeyState *state_;
-};
-
 class BeanKeyCandidateActions final : public ActionableCandidateList {
 public:
   BeanKeyCandidateActions(bool learningWritable, bool lmTypoAvailable)
@@ -213,25 +194,17 @@ BeanKeyState::BeanKeyState(InputContext *inputContext, BeanKeyEngine *engine)
 BeanKeyState::~BeanKeyState() = default;
 
 bool BeanKeyState::focusIn() {
-  if (!start()) {
-    return false;
-  }
-  if (!typoCandidates_.candidates().empty()) {
-    static_cast<void>(apply(normalState_));
-  }
-  return true;
+  return start();
 }
 
 void BeanKeyState::focusOut(bool commitComposition) {
   invalidateStaleSession();
-  if (commitComposition && started_) {
-    static_cast<void>(this->commitComposition());
-  }
   if (started_ && engine_->client().connected()) {
+    // Commit and end in one bounded request, matching the macOS lifecycle.
     auto request = envelope();
-    request.mutable_end_session();
-    static_cast<void>(
-        engine_->client().request(request, engine_->requestTimeout()));
+    request.mutable_request()->mutable_end_session()->set_commit_composition(
+        commitComposition);
+    static_cast<void>(send(std::move(request)));
   }
   started_ = false;
   sessionId_.clear();
@@ -242,117 +215,74 @@ bool BeanKeyState::processKey(KeyEvent &event) {
   if (event.isRelease()) {
     return false;
   }
-  beankey::v1::KeyEvent key;
+  beankey::v2::KeyEvent key;
   beankey::populateKeyEvent(event, &key);
-  if (key.action() == beankey::v1::USER_ACTION_UNSPECIFIED) {
+  if (key.action() == beankey::v2::USER_ACTION_UNSPECIFIED) {
     return false;
   }
   if (!start()) {
-    failSession();
     return false;
   }
 
   const auto candidateList = inputContext_->inputPanel().candidateList();
   const int selection = event.key().digitSelection();
   if (candidateList && selection >= 0 && selection < candidateList->size()) {
-    const auto &candidate = candidateList->candidate(selection);
     if (const auto *word =
-            dynamic_cast<const BeanKeyTypoCorrectionWord *>(&candidate)) {
-      return selectTypoCorrection(word->index());
-    }
-    if (selectedCandidate_ >= 0) {
-      if (const auto *word =
-              dynamic_cast<const BeanKeyCandidateWord *>(&candidate)) {
-        return selectCandidate(word->index());
-      }
-    }
-  }
-
-  if (!typoCandidates_.candidates().empty()) {
-    // Ordinary daemon keys discard its typo list. Navigate the retained list
-    // locally and use the same absolute indices as digits and clicks.
-    switch (key.action()) {
-    case beankey::v1::USER_ACTION_DOWN:
-    case beankey::v1::USER_ACTION_UP:
-    case beankey::v1::USER_ACTION_SPACE: {
-      const bool forward =
-          key.action() == beankey::v1::USER_ACTION_DOWN ||
-          (key.action() == beankey::v1::USER_ACTION_SPACE && !key.shift());
-      typoSelection_ = std::clamp(typoSelection_ + (forward ? 1 : -1), 0,
-                                 typoCandidates_.candidates_size() - 1);
-      displayTypoCorrections();
-      return true;
-    }
-    case beankey::v1::USER_ACTION_ENTER:
-      return selectTypoCorrection(static_cast<std::uint32_t>(typoSelection_));
-    default:
-      break;
+            dynamic_cast<const BeanKeyCandidateWord *>(
+                &candidateList->candidate(selection))) {
+      return selectCandidate(word->index());
     }
   }
 
   auto request = envelope();
-  *request.mutable_key_event() = std::move(key);
-  fillSurroundingText(request.mutable_key_event()->mutable_surrounding_text());
-
+  auto *keyEvent = request.mutable_request()->mutable_key_event();
+  *keyEvent = std::move(key);
+  fillSurroundingText(keyEvent->mutable_surrounding_text());
   return send(std::move(request));
 }
 
 bool BeanKeyState::selectCandidate(std::uint32_t index) {
-  if (!start() || !candidateIndices_.contains(index)) {
-    failSession();
+  if (!start()) {
+    return false;
+  }
+  if (!candidateIndices_.contains(index)) {
+    // A stale row from a previous state: ignore it without touching the shared
+    // connection or the daemon session.
     return false;
   }
   auto request = envelope();
-  request.mutable_select_candidate()->set_index(index);
+  request.mutable_request()->mutable_select_candidate()->set_index(index);
   return send(std::move(request));
 }
 
 bool BeanKeyState::forgetCandidate(std::uint32_t index) {
-  if (!start() || !candidateIndices_.contains(index)) {
-    failSession();
+  if (!start()) {
+    return false;
+  }
+  if (!candidateIndices_.contains(index)) {
     return false;
   }
   auto request = envelope();
-  request.mutable_forget_candidate()->set_index(index);
-  return send(std::move(request));
-}
-
-bool BeanKeyState::selectTypoCorrection(std::uint32_t index) {
-  if (!start() ||
-      index >= static_cast<std::uint32_t>(typoCandidates_.candidates_size())) {
-    failSession();
-    return false;
-  }
-  auto request = envelope();
-  request.mutable_select_typo_correction()->set_index(index);
+  request.mutable_request()->mutable_forget_candidate()->set_index(index);
   return send(std::move(request));
 }
 
 bool BeanKeyState::resetLearning() {
   if (!start()) {
-    failSession();
     return false;
   }
   auto request = envelope();
-  request.mutable_reset_learning();
+  request.mutable_request()->mutable_reset_learning();
   return send(std::move(request));
 }
 
 bool BeanKeyState::requestTypoCorrections() {
   if (!start()) {
-    failSession();
     return false;
   }
   auto request = envelope();
-  request.mutable_request_typo_corrections();
-  const auto response =
-      engine_->client().request(request, engine_->requestTimeout());
-  if (!response || !response->has_typo_correction_response()) {
-    failSession();
-    return false;
-  }
-  showTypoCorrections(response->typo_correction_response());
-  return true;
+  request.mutable_request()->mutable_request_typo_corrections();
+  return send(std::move(request));
 }
 
 bool BeanKeyState::learningAvailable() const { return learningAvailable_; }
@@ -366,10 +296,8 @@ void BeanKeyState::reset() {
     return;
   }
   auto request = envelope();
-  request.mutable_reset_session();
-  if (!send(std::move(request))) {
-    failSession();
-  }
+  request.mutable_request()->mutable_reset_session();
+  static_cast<void>(send(std::move(request)));
 }
 
 bool BeanKeyState::start() {
@@ -385,49 +313,71 @@ bool BeanKeyState::start() {
   sessionId_ = std::to_string(nextSessionId.fetch_add(1));
   nextRequestId_ = 1;
   auto request = envelope();
-  auto *start = request.mutable_start_session();
-  start->set_input_style(beankey::v1::INPUT_STYLE_UNSPECIFIED);
-  start->set_keyboard_language(beankey::v1::KEYBOARD_LANGUAGE_UNSPECIFIED);
-  fillSurroundingText(start->mutable_surrounding_text());
+  fillSurroundingText(
+      request.mutable_request()->mutable_start_session()->mutable_surrounding_text());
   const auto response =
       engine_->client().request(request, engine_->requestTimeout());
-  if (!response || !response->has_state_response()) {
-    engine_->client().disconnect();
+  if (handleFailure(response)) {
     sessionId_.clear();
     return false;
   }
+  const auto *state = stateOf(response);
+  if (state == nullptr) {
+    sessionId_.clear();
+    failConnection();
+    return false;
+  }
   started_ = true;
-  static_cast<void>(apply(response->state_response()));
+  static_cast<void>(apply(*state));
   return true;
 }
 
-bool BeanKeyState::commitComposition() {
-  auto request = envelope();
-  request.mutable_commit_composition();
-  return send(std::move(request));
-}
-
-bool BeanKeyState::send(beankey::v1::Envelope request) {
+bool BeanKeyState::send(beankey::v2::Envelope request) {
   const auto response =
       engine_->client().request(request, engine_->requestTimeout());
-  if (!response || !response->has_state_response()) {
-    failSession();
+  if (handleFailure(response)) {
     return false;
   }
-  return apply(response->state_response());
+  const auto *state = stateOf(response);
+  if (state == nullptr) {
+    failConnection();
+    return false;
+  }
+  return apply(*state);
 }
 
-bool BeanKeyState::apply(const beankey::v1::StateResponse &state) {
-  if (!typoCandidates_.candidates().empty()) {
-    candidateWindowStart_ = 0;
+bool BeanKeyState::handleFailure(const beankey::ClientResponse &response) {
+  if (response.ok()) {
+    return false;
   }
-  typoCandidates_.Clear();
-  typoSelection_ = 0;
-  typoWindowStart_ = 0;
-  normalState_ = state;
-  // Restore normal UI when leaving the local typo list without a new state.
-  // Commits belong to the response that delivered them, never to a redraw.
-  normalState_.clear_commit();
+  if (response.kind == beankey::ClientErrorKind::Protocol &&
+      !response.connectionLevel) {
+    // A correlated session error only invalidates this session. Other input
+    // contexts keep using the shared connection.
+    discardSession();
+  } else {
+    failConnection();
+  }
+  return true;
+}
+
+const beankey::v2::StateResponse *
+BeanKeyState::stateOf(const beankey::ClientResponse &response) const {
+  if (!response.ok() || !response.envelope.has_value()) {
+    return nullptr;
+  }
+  const auto &envelope = *response.envelope;
+  if (envelope.body_case() != beankey::v2::Envelope::kResponse) {
+    return nullptr;
+  }
+  const auto &body = envelope.response();
+  if (body.payload_case() != beankey::v2::Response::kStateResponse) {
+    return nullptr;
+  }
+  return &body.state_response();
+}
+
+bool BeanKeyState::apply(const beankey::v2::StateResponse &state) {
   lmTypoAvailable_ = state.lm_typo_available();
   learningAvailable_ = state.learning_available();
   learningWritable_ = state.learning_writable();
@@ -438,8 +388,12 @@ bool BeanKeyState::apply(const beankey::v1::StateResponse &state) {
 
   candidateIndices_.clear();
   auto candidates = makeCandidateList();
+  const auto window = state.candidate_window();
+  // Typo corrections share the sliding, digit-selectable window with normal
+  // candidate selection; the daemon owns which list is active.
   const bool selecting =
-      state.candidate_window() == beankey::v1::CANDIDATE_WINDOW_SELECTING;
+      window == beankey::v2::CANDIDATE_WINDOW_SELECTING ||
+      window == beankey::v2::CANDIDATE_WINDOW_TYPO_CORRECTION;
   if (selecting) {
     candidates->setSelectionKey(Key::keyListFromString("1 2 3 4 5 6 7 8 9"));
   } else {
@@ -468,7 +422,7 @@ bool BeanKeyState::apply(const beankey::v1::StateResponse &state) {
         (!selecting && index == 0)) {
       candidates->append<BeanKeyCandidateWord>(
           candidate.index(), candidate.text(), candidate.annotation(),
-          candidate.has_composing_count(), this);
+          candidate.is_regular(), this);
     }
   }
   if (selectedCandidate_ >= 0 && selectedCandidate_ < state.candidates_size()) {
@@ -497,7 +451,7 @@ bool BeanKeyState::apply(const beankey::v1::StateResponse &state) {
     panel.setPreedit(preedit);
     panel.setClientPreedit(preedit);
   }
-  if (state.candidate_window() == beankey::v1::CANDIDATE_WINDOW_HIDDEN ||
+  if (window == beankey::v2::CANDIDATE_WINDOW_HIDDEN ||
       candidates->size() == 0) {
     panel.setCandidateList(nullptr);
   } else {
@@ -517,61 +471,33 @@ bool BeanKeyState::apply(const beankey::v1::StateResponse &state) {
   return state.consumed();
 }
 
-void BeanKeyState::showTypoCorrections(
-    const beankey::v1::TypoCorrectionResponse &response) {
-  if (response.candidates().empty()) {
-    static_cast<void>(apply(normalState_));
-    return;
-  }
-  typoCandidates_ = response;
-  typoSelection_ = 0;
-  typoWindowStart_ = 0;
-  candidateIndices_.clear();
-  selectedCandidate_ = -1;
-  displayTypoCorrections();
-}
-
-void BeanKeyState::displayTypoCorrections() {
-  if (typoSelection_ < typoWindowStart_) {
-    typoWindowStart_ = typoSelection_;
-  } else if (typoSelection_ >=
-             typoWindowStart_ + static_cast<int>(kCandidatePageSize)) {
-    typoWindowStart_ = typoSelection_ - static_cast<int>(kCandidatePageSize) + 1;
-  }
-  auto candidates = makeCandidateList();
-  candidates->setSelectionKey(Key::keyListFromString("1 2 3 4 5 6 7 8 9"));
-  const int end =
-      std::min(typoCandidates_.candidates_size(),
-               typoWindowStart_ + static_cast<int>(kCandidatePageSize));
-  for (int index = typoWindowStart_; index < end; ++index) {
-    const auto &candidate = typoCandidates_.candidates(index);
-    candidates->append<BeanKeyTypoCorrectionWord>(
-        static_cast<std::uint32_t>(index), candidate.corrected_input(),
-        candidate.converted_text(), this);
-  }
-  candidates->setGlobalCursorIndex(typoSelection_ - typoWindowStart_);
-  auto &panel = inputContext_->inputPanel();
-  panel.setCandidateList(std::move(candidates));
-  panel.setAuxDown(Text());
-  inputContext_->updateUserInterface(UserInterfaceComponent::InputPanel);
-}
-
 void BeanKeyState::fillSurroundingText(
-    beankey::v1::SurroundingText *surrounding) const {
+    beankey::v2::SurroundingText *surrounding) const {
   const auto &source = inputContext_->surroundingText();
   surrounding->set_available(source.isValid());
-  if (source.isValid()) {
-    surrounding->set_text(source.text());
-    surrounding->set_cursor(source.cursor());
-    surrounding->set_anchor(source.anchor());
+  if (!source.isValid()) {
+    return;
   }
+  const std::string text = source.text();
+  const auto characters = characterCount(text);
+  const auto cursor = std::min<std::size_t>(source.cursor(), characters);
+  const auto anchor = std::min<std::size_t>(source.anchor(), characters);
+  // Bound the frame to a window around the selection. Large documents would
+  // otherwise exceed the 1 MiB IPC limit.
+  const auto startCharacter =
+      std::min(cursor, anchor) > kSurroundingWindow
+          ? std::min(cursor, anchor) - kSurroundingWindow
+          : 0;
+  const auto endCharacter = std::min(
+      characters, std::max(cursor, anchor) + kSurroundingWindow);
+  surrounding->set_text(text.substr(byteOffset(text, startCharacter),
+                                    byteOffset(text, endCharacter) -
+                                        byteOffset(text, startCharacter)));
+  surrounding->set_cursor(static_cast<std::uint32_t>(cursor - startCharacter));
+  surrounding->set_anchor(static_cast<std::uint32_t>(anchor - startCharacter));
 }
 
 void BeanKeyState::clearUi() {
-  normalState_.Clear();
-  typoCandidates_.Clear();
-  typoSelection_ = 0;
-  typoWindowStart_ = 0;
   candidateIndices_.clear();
   selectedCandidate_ = -1;
   candidateWindowStart_ = 0;
@@ -593,16 +519,22 @@ void BeanKeyState::invalidateStaleSession() {
   }
 }
 
-void BeanKeyState::failSession() {
-  engine_->client().disconnect();
+void BeanKeyState::discardSession() {
   started_ = false;
   sessionId_.clear();
   clearUi();
 }
 
-beankey::v1::Envelope BeanKeyState::envelope() {
-  beankey::v1::Envelope request;
-  request.set_protocol_version(kProtocolVersion);
+void BeanKeyState::failConnection() {
+  engine_->invalidateConnection();
+  started_ = false;
+  sessionId_.clear();
+  clearUi();
+}
+
+beankey::v2::Envelope BeanKeyState::envelope() {
+  beankey::v2::Envelope request;
+  request.set_protocol_version(beankey::Client::kProtocolVersion);
   request.set_request_id(nextRequestId_++);
   request.set_session_id(sessionId_);
   return request;
@@ -695,7 +627,8 @@ bool BeanKeyEngine::ensureConnected() {
     return false;
   }
   // Keep an already-running daemon's first key synchronous, but never wait here.
-  if (client_->ensureConnected([] {}, std::chrono::milliseconds(0))) {
+  if (client_->ensureConnected([] { return true; },
+                                std::chrono::milliseconds(0))) {
     ++connectionGeneration_;
     return true;
   }
@@ -714,7 +647,8 @@ bool BeanKeyEngine::ensureConnected() {
     bool ready = false;
     while (!stop.stop_requested() &&
            std::chrono::steady_clock::now() < deadline) {
-      if (prepared->ensureConnected([] {}, std::chrono::milliseconds(0))) {
+      if (prepared->ensureConnected([] { return true; },
+                                        std::chrono::milliseconds(0))) {
         ready = true;
         break;
       }
@@ -736,6 +670,11 @@ bool BeanKeyEngine::ensureConnected() {
     }
   });
   return false;
+}
+
+void BeanKeyEngine::invalidateConnection() {
+  client_->disconnect();
+  ++connectionGeneration_;
 }
 
 std::chrono::milliseconds BeanKeyEngine::requestTimeout() const {

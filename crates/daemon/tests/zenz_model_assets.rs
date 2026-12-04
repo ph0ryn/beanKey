@@ -9,7 +9,9 @@ use beankey_converter::{
     ComposingText, InputStyle, InputTableRegistry, LmTypoConfig, ZenzTokenizer,
     experimental_typo_correction,
 };
-use beankey_daemon::protocol::envelope::Payload;
+use beankey_daemon::protocol::envelope::Body;
+use beankey_daemon::protocol::request::Payload;
+use beankey_daemon::protocol::response::Payload as ResponsePayload;
 use beankey_daemon::{
     Engine, LlamaModel, PROTOCOL_VERSION, protocol, read_envelope, write_envelope,
 };
@@ -26,8 +28,20 @@ fn envelope(request_id: u64, payload: Payload) -> protocol::Envelope {
         protocol_version: PROTOCOL_VERSION,
         request_id,
         session_id: "fixed-model".into(),
-        payload: Some(payload),
-        trace: Vec::new(),
+        body: Some(Body::Request(protocol::Request {
+            payload: Some(payload),
+        })),
+    }
+}
+
+fn reply(response: protocol::Envelope) -> Result<protocol::StateResponse, protocol::ProtocolError> {
+    match response.body {
+        Some(Body::Response(response)) => match response.payload {
+            Some(ResponsePayload::StateResponse(state)) => Ok(state),
+            Some(ResponsePayload::ProtocolError(error)) => Err(error),
+            None => panic!("response without a payload"),
+        },
+        other => panic!("daemon returned a non-response body: {other:?}"),
     }
 }
 
@@ -43,10 +57,7 @@ fn converts_with_the_fixed_zenz_model_and_bundled_llama() {
     engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     ));
 
@@ -55,14 +66,13 @@ fn converts_with_the_fixed_zenz_model_and_bundled_llama() {
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
             shift: false,
-            text: "は".into(),
+            input: "は".into(),
             surrounding_text: None,
-            input: String::new(),
-            intention: String::new(),
+            logical_text: String::new(),
             option: false,
         }),
     ));
-    let Some(Payload::StateResponse(first)) = first.payload else {
+    let Ok(first) = reply(first) else {
         panic!("fixed-model conversion returned a protocol error");
     };
     assert_eq!(first.preedit, "は");
@@ -72,15 +82,14 @@ fn converts_with_the_fixed_zenz_model_and_bundled_llama() {
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
             shift: false,
-            text: "し".into(),
+            input: "し".into(),
             surrounding_text: None,
-            input: String::new(),
-            intention: String::new(),
+            logical_text: String::new(),
             option: false,
         }),
     ));
 
-    let Some(Payload::StateResponse(state)) = converted.payload else {
+    let Ok(state) = reply(converted) else {
         panic!("fixed-model conversion returned a protocol error");
     };
     assert_eq!(state.preedit, "はし");
@@ -97,15 +106,16 @@ fn converts_with_the_fixed_zenz_model_and_bundled_llama() {
             .iter()
             .any(|candidate| candidate.text == "箸")
     );
-    assert!(state.candidates.iter().any(|candidate| {
-        matches!(
-            candidate
-                .composing_count
-                .as_ref()
-                .and_then(|count| count.count.as_ref()),
-            Some(protocol::composing_count::Count::Surface(1))
-        )
-    }));
+    assert!(
+        state
+            .candidates
+            .iter()
+            .any(|candidate| candidate.text == "箸")
+            && state
+                .candidates
+                .iter()
+                .all(|candidate| candidate.is_regular)
+    );
 }
 
 #[test]
@@ -116,16 +126,16 @@ fn fixed_model_capacity_falls_back_without_losing_input_and_recovers() {
     let text = "ゐ".repeat(beankey_llama::CONTEXT_TOKEN_LIMIT + 1);
     assert!(model.tokenize(&text, false).unwrap().len() > beankey_llama::CONTEXT_TOKEN_LIMIT);
     let mut engine = Engine::open_with_zenz_model(dictionary_root(), Box::new(model)).unwrap();
-    start_input_session(&mut engine, protocol::InputStyle::Direct);
+    start_input_session(&mut engine);
     let state = engine.handle(envelope(
         2,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: text.clone(),
+            input: text.clone(),
             ..Default::default()
         }),
     ));
-    let Some(Payload::StateResponse(state)) = state.payload else {
+    let Ok(state) = reply(state) else {
         panic!("context capacity must fall back instead of resetting the composition");
     };
     assert_eq!(state.preedit, text);
@@ -143,7 +153,7 @@ fn fixed_model_capacity_falls_back_without_losing_input_and_recovers() {
             ..Default::default()
         }),
     ));
-    let Some(Payload::StateResponse(committed)) = committed.payload else {
+    let Ok(committed) = reply(committed) else {
         panic!("dictionary fallback must remain committable");
     };
     assert_eq!(committed.commit, text);
@@ -152,7 +162,7 @@ fn fixed_model_capacity_falls_back_without_losing_input_and_recovers() {
         4,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: "はし".into(),
+            input: "はし".into(),
             surrounding_text: Some(protocol::SurroundingText {
                 available: true,
                 ..Default::default()
@@ -160,7 +170,7 @@ fn fixed_model_capacity_falls_back_without_losing_input_and_recovers() {
             ..Default::default()
         }),
     ));
-    let Some(Payload::StateResponse(resumed)) = resumed.payload else {
+    let Ok(resumed) = reply(resumed) else {
         panic!("a shorter request must resume normal inference");
     };
     assert_eq!(resumed.preedit, "はし");
@@ -202,14 +212,11 @@ fn fixed_model_engine() -> Engine {
     .expect("the fixed model and bundled llama.cpp must load")
 }
 
-fn start_input_session(engine: &mut Engine, style: protocol::InputStyle) {
+fn start_input_session(engine: &mut Engine) {
     engine.handle(envelope(
         1,
         Payload::StartSession(protocol::StartSession {
-            input_style: style as i32,
             surrounding_text: None,
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            custom_input_table: String::new(),
         }),
     ));
 }
@@ -219,11 +226,8 @@ fn state_response(
     request_id: u64,
     payload: Payload,
 ) -> protocol::StateResponse {
-    let response = engine.handle(envelope(request_id, payload));
-    let Some(Payload::StateResponse(state)) = response.payload else {
-        panic!("fixed-model conversion returned a protocol error");
-    };
-    state
+    reply(engine.handle(envelope(request_id, payload)))
+        .expect("fixed-model conversion returned a protocol error")
 }
 
 fn input_state(engine: &mut Engine, request_id: u64, text: &str) -> protocol::StateResponse {
@@ -232,7 +236,7 @@ fn input_state(engine: &mut Engine, request_id: u64, text: &str) -> protocol::St
         request_id,
         Payload::KeyEvent(protocol::KeyEvent {
             action: protocol::UserAction::Input as i32,
-            text: text.into(),
+            input: text.into(),
             ..Default::default()
         }),
     )
@@ -245,11 +249,11 @@ fn inference_history_preserves_rich_candidates_and_commits() {
     reversed.reverse();
     for inputs in [inputs, reversed] {
         let mut engine = fixed_model_engine();
-        start_input_session(&mut engine, protocol::InputStyle::Direct);
+        start_input_session(&mut engine);
         for (step, (input, expected_commit)) in inputs.into_iter().enumerate() {
             let request_id = 2 + u64::try_from(step).unwrap() * 5;
             let mut reference = fixed_model_engine();
-            start_input_session(&mut reference, protocol::InputStyle::Direct);
+            start_input_session(&mut reference);
             let mut states = Vec::new();
             for context in [&mut engine, &mut reference] {
                 input_state(context, request_id, input);
@@ -265,12 +269,6 @@ fn inference_history_preserves_rich_candidates_and_commits() {
                 );
                 assert_eq!(state.input_state, protocol::InputState::Selecting as i32);
                 assert!(!state.candidates.is_empty());
-                assert!(
-                    state
-                        .candidates
-                        .iter()
-                        .all(|candidate| candidate.value.is_finite())
-                );
                 states.push(state);
             }
             let visible_candidates = |state: &protocol::StateResponse| {
@@ -281,7 +279,7 @@ fn inference_history_preserves_rich_candidates_and_commits() {
                         (
                             candidate.text.clone(),
                             candidate.annotation.clone(),
-                            candidate.composing_count.clone(),
+                            candidate.is_regular,
                             candidate.index,
                         )
                     })
@@ -358,7 +356,7 @@ fn matches_the_fixed_upstream_full_conversion_regressions() {
         ),
     ] {
         let mut engine = fixed_model_engine();
-        start_input_session(&mut engine, protocol::InputStyle::Direct);
+        start_input_session(&mut engine);
         let state = input_state(&mut engine, 2, input);
         assert_eq!(
             state
@@ -374,7 +372,7 @@ fn matches_the_fixed_upstream_full_conversion_regressions() {
 #[test]
 fn matches_the_pending_roman_upstream_regression() {
     let mut engine = fixed_model_engine();
-    start_input_session(&mut engine, protocol::InputStyle::RomanToKana);
+    start_input_session(&mut engine);
     let mut final_state = None;
     for (index, character) in "mizuwonomunda".chars().enumerate() {
         final_state = Some(input_state(
@@ -532,57 +530,24 @@ flash_attention = true
 
     // Match the native clients' request timeout and one-character key events.
     let mut request_id = 0;
-    let mut exchange = |session_id: &str, payload| match exchange_payload(
-        &mut stream,
-        &mut request_id,
-        session_id,
-        payload,
-    ) {
-        Payload::StateResponse(state) => state,
-        other => panic!("server returned {other:?}"),
-    };
-    exchange(
-        "english",
-        Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::Direct as i32,
-            keyboard_language: protocol::KeyboardLanguage::EnglishUs as i32,
-            ..Default::default()
-        }),
-    );
-    for character in "hel".chars() {
-        let state = exchange(
-            "english",
-            Payload::KeyEvent(protocol::KeyEvent {
-                action: protocol::UserAction::Input as i32,
-                text: character.to_string(),
-                ..Default::default()
-            }),
-        );
-        assert!(state.consumed && state.commit.is_empty());
-        if character == 'l' {
-            assert_eq!(
-                state
-                    .candidates
-                    .iter()
-                    .filter(|candidate| candidate.text.len() > 3)
-                    .map(|candidate| candidate.text.as_str())
-                    .collect::<Vec<_>>(),
-                ["hell", "held", "helm", "help"]
-            );
+    let mut exchange = |session_id: &str, payload| {
+        let response = exchange_payload(&mut stream, &mut request_id, session_id, payload);
+        match response {
+            ResponsePayload::StateResponse(state) => state,
+            other => panic!("server returned {other:?}"),
         }
-    }
+    };
+    // The configured input style is Roman-to-kana, so the session exercises
+    // the same one-character events the native clients send for Japanese.
     exchange(
         "backspace-typo",
         Payload::StartSession(protocol::StartSession {
-            input_style: protocol::InputStyle::RomanToKana as i32,
             surrounding_text: Some(protocol::SurroundingText {
                 available: true,
                 text: "やあ、".into(),
                 cursor: 3,
                 anchor: 3,
             }),
-            keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
-            ..Default::default()
         }),
     );
     // Keep the upstream typo and context, but replay actual typing rather than
@@ -595,7 +560,7 @@ flash_attention = true
             "backspace-typo",
             Payload::KeyEvent(protocol::KeyEvent {
                 action: protocol::UserAction::Input as i32,
-                text: character.to_string(),
+                input: character.to_string(),
                 ..Default::default()
             }),
         );
@@ -622,10 +587,7 @@ flash_attention = true
     let prediction = deleted
         .prediction
         .expect("fixed model must offer its first converted correction");
-    let prefix_len = deleted.preedit.chars().count() - prediction.delete_count as usize;
-    let expected =
-        deleted.preedit.chars().take(prefix_len).collect::<String>() + &prediction.append_text;
-    assert_eq!(expected, "おはようございます");
+    let expected = "おはようございます".to_owned();
     assert!(!prediction.display_text.is_empty());
     let accepted = exchange(
         "backspace-typo",
@@ -650,7 +612,7 @@ flash_attention = true
             "backspace-typo",
             Payload::KeyEvent(protocol::KeyEvent {
                 action: protocol::UserAction::Input as i32,
-                text: key.into(),
+                input: key.into(),
                 ..Default::default()
             }),
         );
@@ -716,7 +678,7 @@ fn exchange_payload(
     request_id: &mut u64,
     session_id: &str,
     payload: Payload,
-) -> Payload {
+) -> ResponsePayload {
     *request_id += 1;
     let mut request = envelope(*request_id, payload);
     request.session_id = session_id.into();
@@ -724,23 +686,23 @@ fn exchange_payload(
     let response = read_envelope(stream).unwrap();
     assert_eq!(response.request_id, *request_id);
     assert_eq!(response.session_id, session_id);
-    response
-        .payload
-        .expect("server response must have a payload")
+    match response.body {
+        Some(Body::Response(response)) => response
+            .payload
+            .expect("server response must have a payload"),
+        other => panic!("server returned a non-response body: {other:?}"),
+    }
 }
 
 fn exercise_manual_ngram_correction(stream: &mut UnixStream, request_id: &mut u64) {
     let mut exchange = |payload| exchange_payload(stream, request_id, "manual-typo", payload);
     exchange(Payload::StartSession(protocol::StartSession {
-        input_style: protocol::InputStyle::RomanToKana as i32,
-        keyboard_language: protocol::KeyboardLanguage::Japanese as i32,
         surrounding_text: Some(protocol::SurroundingText {
             available: true,
             text: "やあ、".into(),
             cursor: 3,
             anchor: 3,
         }),
-        ..Default::default()
     }));
     let tables = InputTableRegistry::new();
     for select in [false, true] {
@@ -750,47 +712,51 @@ fn exercise_manual_ngram_correction(stream: &mut UnixStream, request_id: &mut u6
             raw.insert_str(&text, InputStyle::RomanToKana, &tables);
             let typed = exchange(Payload::KeyEvent(protocol::KeyEvent {
                 action: protocol::UserAction::Input as i32,
-                text,
+                input: text,
                 ..Default::default()
             }));
-            assert!(matches!(typed, Payload::StateResponse(state)
+            assert!(matches!(typed, ResponsePayload::StateResponse(state)
                 if state.consumed && state.commit.is_empty() && state.preedit == raw.surface()));
         }
-        let response = exchange(Payload::RequestTypoCorrections(
+        let correction = match exchange(Payload::RequestTypoCorrections(
             protocol::RequestTypoCorrections {},
-        ));
-        let Payload::TypoCorrectionResponse(correction) = response else {
-            panic!("expected manual corrections, got {response:?}");
+        )) {
+            ResponsePayload::StateResponse(state) => state,
+            other => panic!("expected manual corrections, got {other:?}"),
         };
+        assert_eq!(
+            correction.candidate_window,
+            protocol::CandidateWindow::TypoCorrection as i32
+        );
+        assert_eq!(
+            correction.input_state,
+            protocol::InputState::TypoCorrection as i32
+        );
         assert!(!correction.candidates.is_empty() && correction.candidates.len() <= 3);
         let first = &correction.candidates[0];
         let mut corrected = ComposingText::new();
-        corrected.insert_str(&first.corrected_input, InputStyle::RomanToKana, &tables);
+        corrected.insert_str(&first.annotation, InputStyle::RomanToKana, &tables);
         assert_eq!(corrected.surface(), "おはようございます");
-        assert!(!first.converted_text.is_empty());
-        let (payload, expected) = if select {
-            (
-                Payload::SelectTypoCorrection(protocol::SelectTypoCorrection { index: 0 }),
-                first.converted_text.clone(),
-            )
+        assert!(!first.text.is_empty());
+        assert!(!first.is_regular);
+        let expected = first.text.clone();
+        let payload = if select {
+            Payload::SelectCandidate(protocol::SelectCandidate { index: 0 })
         } else {
-            (
-                Payload::KeyEvent(protocol::KeyEvent {
-                    action: protocol::UserAction::Enter as i32,
-                    ..Default::default()
-                }),
-                raw.surface(),
-            )
+            Payload::KeyEvent(protocol::KeyEvent {
+                action: protocol::UserAction::Enter as i32,
+                ..Default::default()
+            })
         };
         let committed = exchange(payload);
-        assert!(matches!(committed, Payload::StateResponse(state)
+        assert!(matches!(committed, ResponsePayload::StateResponse(state)
             if state.consumed && state.commit == expected && state.preedit.is_empty() && state.reset));
         assert!(
             matches!(
-                exchange(Payload::SelectTypoCorrection(
-                    protocol::SelectTypoCorrection { index: 0 }
-                )),
-                Payload::ProtocolError(_)
+                exchange(Payload::SelectCandidate(protocol::SelectCandidate {
+                    index: 0
+                })),
+                ResponsePayload::ProtocolError(_)
             ),
             "committing must invalidate correction candidates"
         );

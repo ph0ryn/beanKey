@@ -13,7 +13,7 @@ using namespace beankey;
   std::string _sessionId;
   uint64_t _nextRequest;
   NSUInteger _generation;
-  v1::StateResponse _state;
+  v2::StateResponse _state;
 }
 - (instancetype)initWithConnection:(BKDaemonConnection *)connection {
   self = [super init];
@@ -40,9 +40,9 @@ using namespace beankey;
 - (BOOL)learningAvailable {
   return _state.learning_available();
 }
-- (v1::Envelope)envelope {
-  v1::Envelope request;
-  request.set_protocol_version(1);
+- (v2::Envelope)envelope {
+  v2::Envelope request;
+  request.set_protocol_version(Client::kProtocolVersion);
   request.set_request_id(_nextRequest++);
   request.set_session_id(_sessionId);
   return request;
@@ -61,6 +61,19 @@ using namespace beankey;
   [_connection disconnect];
   [self clear];
 }
+- (BOOL)applyEnvelope:(const std::optional<v2::Envelope> &)envelope
+               commit:(BOOL)commit {
+  if (!envelope ||
+      envelope->body_case() != v2::Envelope::kResponse ||
+      envelope->response().payload_case() != v2::Response::kStateResponse)
+    return NO;
+  const auto &state = envelope->response().state_response();
+  if (!macos::applyText(state, _textClient, !_state.preedit().empty()))
+    return NO;
+  _state = state;
+  [_panel showState:_state client:_textClient];
+  return commit ? YES : state.consumed();
+}
 - (BOOL)start {
   if (_generation != _connection.generation)
     [self clear];
@@ -74,68 +87,69 @@ using namespace beankey;
   _sessionId = NSUUID.UUID.UUIDString.UTF8String;
   _nextRequest = 1;
   auto request = [self envelope];
-  *request.mutable_start_session()->mutable_surrounding_text() =
-      macos::surroundingText(_textClient);
-  const auto response = [_connection request:request];
-  if (!response || !response->has_state_response()) {
-    [self fail];
+  *request.mutable_request()
+       ->mutable_start_session()
+       ->mutable_surrounding_text() = macos::surroundingText(_textClient);
+  const auto result = [_connection request:request];
+  if (!result.envelope) {
+    if (result.connectionAlive) {
+      // A correlated protocol error only invalidates this session.
+      [self clear];
+    } else {
+      [self fail];
+    }
     return NO;
   }
-  _state = response->state_response();
+  if (![self applyEnvelope:result.envelope commit:YES]) {
+    // A local presentation failure invalidates this session only; the shared
+    // transport and other windows stay usable.
+    [self clear];
+    return NO;
+  }
   return YES;
 }
-- (BOOL)send:(const v1::Envelope &)request {
-  const auto response = [_connection request:request];
-  if (!response || !response->has_state_response()) {
-    [self fail];
+- (BOOL)send:(const v2::Envelope &)request {
+  const auto result = [_connection request:request];
+  if (!result.envelope) {
+    if (result.connectionAlive) {
+      [self clear];
+    } else {
+      [self fail];
+    }
     return NO;
   }
-  const auto &state = response->state_response();
-  if (!macos::applyText(state, _textClient, !_state.preedit().empty())) {
-    [self fail];
+  if (![self applyEnvelope:result.envelope commit:NO]) {
+    [self clear];
     return NO;
   }
-  _state = state;
-  [_panel showState:_state client:_textClient];
-  return state.consumed();
+  return _state.consumed();
 }
 - (BOOL)select:(uint32_t)index {
   if (!_textClient || ![self start])
     return NO;
   auto request = [self envelope];
-  if ([_panel selectedTypoCandidate])
-    request.mutable_select_typo_correction()->set_index(index);
-  else
-    request.mutable_select_candidate()->set_index(index);
+  request.mutable_request()->mutable_select_candidate()->set_index(index);
   return [self send:request];
 }
 - (void)forget:(uint32_t)index {
   if (!_textClient || ![self start])
     return;
   auto request = [self envelope];
-  request.mutable_forget_candidate()->set_index(index);
+  request.mutable_request()->mutable_forget_candidate()->set_index(index);
   [self send:request];
 }
 - (void)requestTypos {
   if (!_textClient || ![self start])
     return;
   auto request = [self envelope];
-  request.mutable_request_typo_corrections();
-  const auto response = [_connection request:request];
-  if (!response || !response->has_typo_correction_response()) {
-    [self fail];
-    return;
-  }
-  if (response->typo_correction_response().candidates_size())
-    [_panel showTypos:response->typo_correction_response() client:_textClient];
-  else
-    [_panel showState:_state client:_textClient];
+  request.mutable_request()->mutable_request_typo_corrections();
+  [self send:request];
 }
 - (void)resetLearning {
   if (!_textClient || ![self start])
     return;
   auto request = [self envelope];
-  request.mutable_reset_learning();
+  request.mutable_request()->mutable_reset_learning();
   [self send:request];
 }
 - (BOOL)handleEvent:(NSEvent *)event client:(id<IMKTextInput>)client {
@@ -143,7 +157,7 @@ using namespace beankey;
     return NO;
   _textClient = client;
   auto key = macos::keyEvent(event);
-  if (key.action() == v1::USER_ACTION_UNSPECIFIED) {
+  if (key.action() == v2::USER_ACTION_UNSPECIFIED) {
     if (event.modifierFlags & NSEventModifierFlagCommand)
       [self commit:client];
     return NO;
@@ -162,25 +176,9 @@ using namespace beankey;
     if (index)
       return [self select:*index];
   }
-  if (const auto selected = [_panel selectedTypoCandidate]) {
-    // Ordinary daemon keys discard its typo list. Navigate the retained list
-    // locally, then select with the same absolute index as a digit or click.
-    switch (key.action()) {
-    case v1::USER_ACTION_DOWN:
-      return [_panel moveTypoSelectionForward:YES client:client];
-    case v1::USER_ACTION_UP:
-      return [_panel moveTypoSelectionForward:NO client:client];
-    case v1::USER_ACTION_SPACE:
-      return [_panel moveTypoSelectionForward:!key.shift() client:client];
-    case v1::USER_ACTION_ENTER:
-      return [self select:*selected];
-    default:
-      break;
-    }
-  }
   *key.mutable_surrounding_text() = macos::surroundingText(client);
   auto request = [self envelope];
-  *request.mutable_key_event() = key;
+  *request.mutable_request()->mutable_key_event() = key;
   return [self send:request];
 }
 - (void)commit:(id<IMKTextInput>)client {
@@ -190,16 +188,30 @@ using namespace beankey;
     return;
   }
   auto request = [self envelope];
-  request.mutable_commit_composition();
+  request.mutable_request()->mutable_commit_composition();
   [self send:request];
 }
 - (void)deactivate:(id<IMKTextInput>)client {
   _textClient = client;
-  [self commit:client];
+  if (_generation != _connection.generation) {
+    // A stale session was invalidated by an earlier transport failure.
+    [self clear];
+    _textClient = nil;
+    return;
+  }
   if (!_sessionId.empty() && _connection.ready) {
+    // Commit and end in a single bounded request instead of a 5s commit
+    // followed by another 5s teardown.
     auto request = [self envelope];
-    request.mutable_end_session();
-    [_connection request:request];
+    request.mutable_request()->mutable_end_session()->set_commit_composition(
+        true);
+    const auto result = [_connection request:request];
+    if (result.envelope) {
+      // Apply the final commit so the marked text is inserted exactly once.
+      static_cast<void>([self applyEnvelope:result.envelope commit:YES]);
+    } else if (!result.connectionAlive) {
+      [self fail];
+    }
   }
   [self clear];
   _textClient = nil;

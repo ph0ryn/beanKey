@@ -1,59 +1,21 @@
 # beanKey
 
-beanKeyは、[azooKey Desktop](https://github.com/azooKey/azooKey-Desktop)の日本語入力体験を、NixOS上のFcitx5とmacOSで使うための日本語入力エンジンです。
+[azooKey Desktop](https://github.com/azooKey/azooKey-Desktop) の日本語入力体験を、NixOS 上の Fcitx5 と macOS で使うための日本語かな漢字変換エンジンです。
 
-Fcitx5とmacOSは共通のRustバックエンドを使う横並びのフロントエンドです。操作と使用感をほぼ互換にすることを目標とし、OS制約による一時的な差も将来の互換対象として扱います。
-
-ニューラルかな漢字変換システムには、[zenz-v3.2-small-gguf](https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf)を使用します。
+Linux と macOS の両方で共通の操作感と変換設定を利用できます。ニューラルかな漢字変換モデルには [zenz-v3.2-small-gguf](https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf) を同梱します。
 
 > [!note]
 > 現在は実験的な段階です。設定や内部データ形式は、今後予告なく変わる可能性があります。
 
-## 主な機能
+## Install
 
-- ローマ字、AZIK、かな入力、カスタム入力テーブル
-- 通常変換、ライブ変換、文節単位の確定、再変換
-- Zenzaiによる文脈を考慮した候補評価
-- 日本語、英語、ギリシャ語の入力中予測
-- 学習、ユーザー辞書、入力訂正
-- LinuxではFcitx5標準UI、macOSではInputMethodKitと同梱Fcitx5テーマに合わせた候補パネル
-- NixOS moduleとLinux/macOS共通のHome Manager moduleによる宣言的な導入と設定
+対応プラットフォームは `x86_64-linux`、`aarch64-linux`、`aarch64-darwin` です。実環境での動作確認済み構成は `x86_64-linux`（NixOS、Fcitx5、X11）です。`aarch64-darwin`（Apple Silicon macOS）ではパッケージビルド・自動テスト・AppKit 結合テストを確認しています。Wayland、`aarch64-linux`、Intel Mac、NixOS 以外の Linux ディストリビューションでは実環境未確認です。
 
-azooKey DesktopのAI変換や設定GUIは実装しません。
+NixOS・macOS ともに、`beanKey.inputs.nixpkgs.follows` は指定しないでください。beanKey 自身が固定した nixpkgs を使い、依存関係と Cachix のビルド条件を維持します。
 
-### azooKey Desktopとの違い
+### Cachix (Optional)
 
-beanKeyは、AzooKeyKanaKanjiConverterのかな漢字変換機能と、azooKey Desktopの日本語入力操作を参照しています。ただし、azooKey Desktopそのものを移植するものではありません。
-
-次の機能は対象外です。
-
-- Control+SによるAI置換候補や続きの提案
-- 選択テキストへ指示を与えるAI変換
-- OpenAI APIやApple Foundation Modelsとの通信
-- macOS固有の設定画面
-- azooKey Desktopの候補ウィンドウの再現
-- Swift APIとのソース互換性またはABI互換性
-
-macOSの候補パネルは候補・注釈・予測の表示に限定します。変換候補、内部trace、prompt、token、logitが固定原作と完全に一致するかの厳密な適合検証は、まだ行っていません。
-
-英語・ギリシャ語補完には、原作のOS標準APIの代わりに[spellbook 0.4.2](https://docs.rs/spellbook/0.4.2/spellbook/)とリポジトリに固定した英語・ギリシャ語のHunspell形式辞書を使います。n-gramによる候補生成は無効にしており、候補の内容や順位は原作およびHunspell本体と異なる場合があります。
-
-候補の確定は、固定したazooKey Desktopと同様に両OSとも通常の文字列挿入として行います。括弧候補を確定しても、カーソルを括弧の内側へ自動では移動しません。
-
-## 動作環境
-
-動作確認済みの環境は、`x86_64-linux`、NixOS 26.11、Fcitx5 5.1.21、X11です。
-macOSの`aarch64-darwin`では、Nix packageのビルド、Rustテスト、AppKit上のmarked text・候補選択・確定・通信失敗時の復旧、実daemonとの接続を確認しています。通常アプリでの入力操作は引き続き受入検証中です。
-Wayland、`aarch64-linux`、Intel Mac、NixOS以外のLinuxディストリビューションでは、まだ実環境で確認していません。
-推論には、Cargo依存の[`llama-cpp-sys-2` 0.1.160](https://crates.io/crates/llama-cpp-sys-2/0.1.160)に同梱されたllama.cpp（revision [`d81235049384534c167caea52b85a694f6103d14`](https://github.com/ggml-org/llama.cpp/tree/d81235049384534c167caea52b85a694f6103d14)）を静的linkして使用します。Nixでも通常のCargo buildでも同じsourceを使い、systemのllama.cppや外部backend directoryは必要ありません。macOSではCPUに加えてMetalを使用します。これは推論部分の依存管理の変更であり、Nixを使わない製品全体の導入やWindows対応を提供するものではありません。
-
-## インストール
-
-NixOS・macOSともに、`beanKey.inputs.nixpkgs.follows`は指定しないでください。beanKey自身が固定したnixpkgsを使い、依存関係とCachixのビルド条件を維持します。
-
-### Cachix（任意）
-
-[beankeyのCachix](https://beankey.cachix.org)を利用すると、キャッシュにあるビルド済みパッケージを取得できます。
+[beankey の Cachix](https://beankey.cachix.org) を設定すると、キャッシュにあるビルド済みパッケージを取得できます。
 
 ```nix
 nix.settings = {
@@ -64,7 +26,7 @@ nix.settings = {
 };
 ```
 
-`nix.conf`を直接管理する場合は、`/etc/nix/nix.conf`へ次を追記し、Nix daemonを再起動してください。
+`nix.conf` を直接管理する場合は `/etc/nix/nix.conf` へ次を追記し、Nix daemon を再起動してください。
 
 ```ini
 extra-substituters = https://beankey.cachix.org
@@ -73,13 +35,12 @@ extra-trusted-public-keys = beankey.cachix.org-1:iE4tWJfPogk+oWopayLECdSsw+H1vqs
 
 ### NixOS
 
-NixOS flakeへbeanKeyを追加し、NixOS moduleを読み込みます。
+NixOS flake へ `beanKey` を追加し、`beanKey.nixosModules.default` を読み込みます。
 
 ```nix
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-
     beanKey.url = "github:ph0ryn/beankey";
   };
 
@@ -99,11 +60,11 @@ NixOS flakeへbeanKeyを追加し、NixOS moduleを読み込みます。
 }
 ```
 
-Switch後にFcitx5を再起動し、Fcitx5の入力メソッド設定から`beanKey`を追加してください。
+適用後に Fcitx5 を再起動し、Fcitx5 の入力メソッド設定から `beanKey` を追加してください。
 
-### Home Manager（Linux / macOS）
+### Home Manager (Linux / macOS)
 
-LinuxとmacOSでは、同じflake inputの`beanKey.homeModules.default`をHome Managerへ読み込み、同じ`programs.beanKey`で設定できます。
+Linux と macOS の両方で `beanKey.homeModules.default` を読み込み、`programs.beanKey` で設定します。
 
 ```nix
 {
@@ -112,34 +73,49 @@ LinuxとmacOSでは、同じflake inputの`beanKey.homeModules.default`をHome M
 }
 ```
 
-LinuxではFcitx5とbeanKeyアドオン、ユーザーごとの変換設定を導入します。NixOS moduleによる管理も引き続き利用できます。NixOS管理からHome Managerへ移す場合は、`programs.beanKey`と既存の`i18n.inputMethod`設定をHome Manager側へ移し、NixOS側ではFcitx5を有効にしないでください。適用後はFcitx5を再起動し、入力メソッドに`beanKey`を追加します。
+- **Linux**: Fcitx5 と beanKey アドオン、ユーザーごとの変換設定を導入します。NixOS 管理から Home Manager へ移す場合は、`programs.beanKey` と既存の `i18n.inputMethod` 設定を Home Manager 側へ移し、NixOS 側では Fcitx5 を有効にしないでください。適用後に Fcitx5 を再起動し、入力メソッドに `beanKey` を追加します。
+- **macOS**: 適用時に `~/Library/Input Methods/beanKey.app` を配置して入力ソースとして登録し、パッケージや設定の変更時には旧プロセスを自動停止します。システム設定の **キーボード → テキスト入力 → 編集 → 追加** から日本語の **beanKey** を追加してください。`useBeanKeyTheme` は Linux 専用で、macOS では常に同梱テーマに合わせた表示を使います。
 
-macOSではactivationが下記と同じインストーラーを実行します。入力ソースへの追加はシステム設定で行ってください。変換・学習設定は両OSで共通です。`useBeanKeyTheme`はLinux専用で、macOSは常に同梱テーマに合わせた表示を使用します。
+### macOS (Standalone)
 
-### macOS（Apple Silicon）
-
-Nixを導入した環境で、checkoutから実行します。
+Nix を導入した Apple Silicon Mac で、リポジトリのチェックアウトからインストーラを実行します。
 
 ```sh
 nix run .#macos-input-method
 ```
 
-`~/Library/Input Methods/beanKey.app`へ実体をコピーし、ローカル署名と入力ソースの登録を行います。Nix storeへのsymlinkではありません。システム設定の「キーボード → テキスト入力 → 編集 → 追加」で、日本語の`beanKey`を追加してください。登録だけでは入力ソースの有効化・選択は行いません。
+`~/Library/Input Methods/beanKey.app` へ実体をコピーし、ローカル署名と入力ソースの登録を行います（登録だけでは入力ソースの有効化・選択は変更しません）。システム設定の **キーボード → テキスト入力 → 編集 → 追加** から日本語の **beanKey** を追加してください。
 
-コピーしたアプリが参照するdaemonとライブラリは、`~/Library/Application Support/beanKey/package`のNix GC rootで保持します。アンインストールするときは、入力ソースからbeanKeyを外し、アプリとこの参照を削除してください。学習データは別の`learning`ディレクトリに残ります。
+アンインストールするときは、入力ソースから **beanKey** を外したうえで、`~/Library/Input Methods/beanKey.app` と `~/Library/Application Support/beanKey/package` を削除してください。学習データは別の `~/Library/Application Support/beanKey/learning` に残ります。
 
-初回導入や更新後に入力ソースが反映されない場合は、ログアウトして再ログインしてください。単体installerは起動中の旧プロセスを停止しません。Home Managerではpackageや設定の変更時などにフロントエンドとdaemonを停止し、次回の必要時に新しいプロセスを起動します。
+## Features
 
-daemonは入力メソッドが必要時に起動します。初回のモデル読み込みが終わるまでは、キーを溜めずにアプリへ返します。起動診断ログは`~/Library/Logs/beanKey/daemon.log`にあります。
+- **多様な入力方式** — ローマ字、AZIK、かな入力（JIS / US）、カスタム入力テーブルで入力できます。
+- **かな漢字変換** — 通常変換、ライブ変換、文節範囲の調整と文節単位の確定、文脈を考慮した候補提示を行えます。
+- **表記変換と Unicode 入力** — ひらがな、カタカナ、半角カナ、全角英数、半角英数への一括変換と、Unicode コードポイント入力を行えます。
+- **入力予測と入力訂正** — 日本語・英語・ギリシャ語の入力中予測と、辞書および言語モデルによる入力訂正を利用できます。
+- **学習とユーザー辞書** — 候補選択の学習・忘却・全消去に加え、ユーザー辞書を利用できます。
+- **宣言的な導入と設定** — NixOS module と Home Manager module で、Linux と macOS に共通の設定を適用できます。
 
-## 設定
+主なキー操作は次のとおりです。詳しい一覧と状態ごとの動作は [操作方法](docs/usage.md)、対象範囲と制約は [仕様](docs/spec.md) を参照してください。
 
-設定例（`settings`内はすべて省略可能）
+| キー | 動作 |
+| --- | --- |
+| `Space` / `↓` | 変換を開始、または次の候補へ移動 |
+| `Shift+Space` / `↑` | 候補選択中に前の候補へ移動 |
+| `Enter` | 入力または選択中の範囲を確定 |
+| `Escape` | 候補選択を戻す。入力中は文字列を取り消す |
+| `Tab` | 表示中の予測を受け入れる |
+| `1` から `9` | 表示中の候補を番号で選択 |
+
+## Configuration
+
+Nix では `programs.beanKey.settings` に、TOML と同じキーと構造で設定します。`settings` 内の項目はすべて省略でき、空の場合は既定値が使われます。
 
 ```nix
 programs.beanKey = {
   enable = true;
-  useBeanKeyTheme = true; # Linuxのみ。macOSではこの行を省略します。
+  useBeanKeyTheme = true; # Linux のみ。macOS では省略します。
 
   settings = {
     conversion = {
@@ -157,47 +133,43 @@ programs.beanKey = {
 };
 ```
 
-詳細は[configuration.md](docs/configuration.md)を参照してください。
+手書きの TOML で管理する場合は、Linux では `$XDG_CONFIG_HOME/beankey/config.toml`（未配置時は `/etc/beankey/config.toml`）、macOS では `~/Library/Application Support/beanKey/config.toml` に配置します。すべての設定項目と既定値は [設定リファレンス](docs/configuration.md) を参照してください。
 
-## 基本操作
+## Troubleshooting
 
-| キー | 動作 |
-| --- | --- |
-| `Space` / `↓` | 変換を開始、または次の候補へ移動 |
-| `Shift+Space` / `↑` | 候補選択中に前の候補へ移動 |
-| `Enter` | 入力または選択中の範囲を確定 |
-| `Escape` | 候補選択を戻す。入力中は文字列を取り消す |
-| `Tab` | 表示中の予測を受け入れる |
-| `1`から`9` | 表示中の候補を番号で選択 |
+- **macOS で初回導入や更新が反映されない**: 単体インストーラは起動中の旧プロセスを停止しません。ログアウトして再ログインしてください。
+- **入力開始直後に変換が反応しない**: デーモンは入力メソッドが必要時に自動起動します。初回のモデル読み込みが終わるまでは、キーを溜めずにアプリケーションへそのまま返します。
+- **macOS でデーモンの起動状態を確認したい**: 起動診断ログは `~/Library/Logs/beanKey/daemon.log` に記録されます。
 
-日本語の補完予測を`Tab`で受け入れると、残りの読みを補って入力を続けられます。Zenzaiによる変換では、受け入れた部分の表記を以降の候補にも維持します。
+## Documentation
 
-操作の詳しい一覧と状態ごとの動作は、[usage.md](docs/usage.md)を参照してください。
+- [usage.md](docs/usage.md)
+- [configuration.md](docs/configuration.md)
+- [spec.md](docs/spec.md)
+- [architecture.md](docs/architecture.md)
+- [verification.md](docs/verification.md)
+- [development.md](docs/development.md)
 
-## 開発時のビルド
+## Development
 
-`nix develop`はRust toolchain、CMake、C/C++ toolchain、Protobuf、bindgen用libclangとテスト資産のpathを用意します。llama.cppはCargoが固定されたsys crateからビルドし、Nix専用の別実装へ切り替えません。
+`nix develop` は Rust ツールチェーン、CMake、Ninja、C/C++ コンパイラ、Protobuf、bindgen 用 libclang とテスト資産のパスを用意します。
+
+Rust ワークスペースのテストを実行します。
 
 ```sh
 nix develop --command cargo test --locked --workspace --all-targets
 ```
 
-通常のCargo環境でも推論crateをビルドできますが、Rustに加えてCMake、C/C++ compiler、bindgenが読み込めるlibclangが必要です。libclangを標準の場所へ配置しない場合は、ビルド時に`LIBCLANG_PATH`で指定します。macOSではSDKとObjective-C/assembly compilerを含むCommand Line Toolsも必要です。daemonまでビルドする場合はProtobuf compilerも必要です。辞書の読み込みはRustの`rsmarisa`を使うため、native MARISAは不要です。Hunspell本体にも依存しません。
+全パッケージのビルドと検証を一括で実行します。
 
-[`.cargo/config.toml`](.cargo/config.toml)はビルド時だけの設定です。x86で追加ISAが暗黙に有効になることを避け、Metalのshader sourceを実行ファイルへ埋め込みます。外部の`.metal`や`.metallib`ファイルは配布しませんが、実行時のMetal frameworkとshader compilationは引き続き必要です。静的linkはdaemon全体の完全静的linkを意味せず、C++ runtimeとOS frameworkは残ります。可搬性のための設定であり、性能改善の計測結果を示すものではありません。
+```sh
+nix flake check --print-build-logs
+```
 
-## ライセンス
+CMake によるローカルビルドと非 Nix 環境の前提は [開発ガイド](docs/development.md) を参照してください。
 
-MIT
+## License
 
-### 参照実装
+[MIT](LICENSE)
 
-beanKeyは、次の実装を設計と動作の基準として参照しています。
-
-- [AzooKeyKanaKanjiConverter](https://github.com/azooKey/AzooKeyKanaKanjiConverter/tree/93766c46e31fa6a18b7ced49dab31337780f6f45): かな漢字変換とZenzai
-- [azooKey Desktop](https://github.com/azooKey/azooKey-Desktop/tree/3ae5a4651c329d48fee9b9ec7ac1bcd60b940a12): 日本語入力の操作と表示
-- [fcitx5-mozc](https://github.com/fcitx/mozc/tree/3f8dea4bdf72c6af200ecdbe3d456871fb1d5e03/src/unix/fcitx5): Fcitx5連携とデーモン起動
-
-### 再配布資産
-
-[THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)に記載しています。
+再配布資産のライセンスと出典は [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) を参照してください。

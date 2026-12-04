@@ -1039,6 +1039,7 @@ impl ConversionSession {
 
     pub fn reset(&mut self) {
         self.composing.stop();
+        self.full_composing = None;
         self.candidates.clear();
         self.context = ConversionContext::default();
         self.last_committed = None;
@@ -1595,5 +1596,28 @@ mod tests {
             compatible[0].composing_count,
             ComposingCount::Surface(composing.surface_graphemes().len())
         );
+    }
+
+    #[test]
+    fn reset_clears_active_segment_request() {
+        let tables = InputTableRegistry::new();
+        let mut session = ConversionSession::new();
+        session.insert_str("あいう", InputStyle::Direct, &tables);
+        session.move_cursor(-1);
+        session.begin_segment_request(&tables);
+        assert_eq!(session.composing().surface(), "あい");
+        assert_eq!(session.zenz_model_composing().surface(), "あいう");
+
+        session.reset();
+        assert!(session.composing().is_empty());
+        assert!(session.zenz_model_composing().is_empty());
+
+        session.insert_str("かきく", InputStyle::Direct, &tables);
+        session.move_cursor(-1);
+        session.begin_segment_request(&tables);
+        assert_eq!(session.composing().surface(), "かき");
+        assert_eq!(session.zenz_model_composing().surface(), "かきく");
+        session.end_segment_request();
+        assert_eq!(session.composing().surface(), "かきく");
     }
 }

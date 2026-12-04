@@ -5,7 +5,6 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 
 use encoding_rs::Encoding;
 
@@ -47,7 +46,6 @@ pub enum HunspellError {
         dictionary: PathBuf,
         message: String,
     },
-    WorkerStopped,
 }
 
 impl fmt::Display for HunspellError {
@@ -82,7 +80,6 @@ impl fmt::Display for HunspellError {
                 dictionary.display(),
                 affix.display()
             ),
-            Self::WorkerStopped => write!(formatter, "Hunspell completion worker stopped"),
         }
     }
 }
@@ -97,7 +94,8 @@ impl Error for HunspellError {
 }
 
 pub struct HunspellCompleter {
-    requests: mpsc::Sender<CompletionRequest>,
+    english_us: HunspellDictionary,
+    greek: HunspellDictionary,
 }
 
 impl HunspellCompleter {
@@ -105,73 +103,25 @@ impl HunspellCompleter {
         english_us_base: impl AsRef<Path>,
         greek_base: impl AsRef<Path>,
     ) -> Result<Self, HunspellError> {
-        let english_us_base = english_us_base.as_ref().to_path_buf();
-        let greek_base = greek_base.as_ref().to_path_buf();
-        let (requests, receiver) = mpsc::channel::<CompletionRequest>();
-        let (ready, readiness) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("beankey-hunspell".into())
-            .spawn(move || {
-                let dictionaries = (|| {
-                    Ok::<_, HunspellError>((
-                        HunspellDictionary::open(english_us_base)?,
-                        HunspellDictionary::open(greek_base)?,
-                    ))
-                })();
-                let (english_us, greek) = match dictionaries {
-                    Ok(dictionaries) => dictionaries,
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                        return;
-                    }
-                };
-                if ready.send(Ok(())).is_err() {
-                    return;
-                }
-                while let Ok(request) = receiver.recv() {
-                    let dictionary = match request.language {
-                        ForeignLanguage::EnglishUs => &english_us,
-                        ForeignLanguage::Greek => &greek,
-                    };
-                    let suggestions = dictionary.suggestions(&request.input);
-                    let _ = request.response.send(suggestions);
-                }
-            })
-            .map_err(|_| HunspellError::WorkerStopped)?;
-        readiness
-            .recv()
-            .map_err(|_| HunspellError::WorkerStopped)??;
-        Ok(Self { requests })
+        let english_us = HunspellDictionary::open(english_us_base)?;
+        let greek = HunspellDictionary::open(greek_base)?;
+        Ok(Self { english_us, greek })
     }
 }
 
 impl ForeignCompletionProvider for HunspellCompleter {
     fn completions(&self, language: ForeignLanguage, input: &str) -> Vec<String> {
-        let (response, receiver) = mpsc::sync_channel(1);
-        if self
-            .requests
-            .send(CompletionRequest {
-                language,
-                input: input.to_owned(),
-                response,
-            })
-            .is_err()
-        {
-            return Vec::new();
-        }
-        receiver
-            .recv()
-            .unwrap_or_default()
+        let dictionary = match language {
+            ForeignLanguage::EnglishUs => &self.english_us,
+            ForeignLanguage::Greek => &self.greek,
+        };
+        let lowered_input = input.to_lowercase();
+        dictionary
+            .suggestions(input)
             .into_iter()
-            .filter(|candidate| starts_with_ignoring_case(candidate, input))
+            .filter(|candidate| candidate.to_lowercase().starts_with(&lowered_input))
             .collect()
     }
-}
-
-struct CompletionRequest {
-    language: ForeignLanguage,
-    input: String,
-    response: mpsc::SyncSender<Vec<String>>,
 }
 
 struct HunspellDictionary(spellbook::Dictionary);
@@ -350,10 +300,6 @@ fn foreign_candidate(word: &str, ruby: &str, value: f32, input_count: usize) -> 
         501,
         vec![entry],
     )
-}
-
-fn starts_with_ignoring_case(candidate: &str, input: &str) -> bool {
-    candidate.to_lowercase().starts_with(&input.to_lowercase())
 }
 
 fn unique(candidates: Vec<Candidate>) -> Vec<Candidate> {

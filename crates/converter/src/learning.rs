@@ -538,10 +538,11 @@ fn save_records(
     state: &LearningState,
     records: &mut Vec<LearningRecord>,
 ) -> Result<(), LearningError> {
+    recover_if_paused(&state.directory)?;
     decay(records, state.today);
     records.sort_by_key(|record| std::cmp::Reverse(record.last_used_day));
     records.truncate(state.max_count);
-    let files = encode_files(records, &state.character_ids);
+    let files = encode_files(records, &state.character_ids)?;
     write_temporary(&state.directory, LOUDS_FILE, &files.louds)?;
     write_temporary(&state.directory, LOUDS_CHARS_FILE, &files.characters)?;
     write_temporary(&state.directory, METADATA_FILE, &files.metadata)?;
@@ -592,7 +593,10 @@ struct EncodedMemory {
     shards: Vec<Vec<u8>>,
 }
 
-fn encode_files(records: &[LearningRecord], character_ids: &CharacterIdMap) -> EncodedMemory {
+fn encode_files(
+    records: &[LearningRecord],
+    character_ids: &CharacterIdMap,
+) -> Result<EncodedMemory, LearningError> {
     let index::EncodedIndex {
         louds,
         characters,
@@ -601,12 +605,13 @@ fn encode_files(records: &[LearningRecord], character_ids: &CharacterIdMap) -> E
     for block in &mut blocks {
         block.truncate(u8::MAX as usize);
     }
-    let mut metadata = u32::try_from(blocks.len())
-        .unwrap_or(u32::MAX)
-        .to_le_bytes()
-        .to_vec();
+    let block_count = u32::try_from(blocks.len())
+        .map_err(|_| LearningError::InvalidData("learning metadata block count overflow"))?;
+    let mut metadata = block_count.to_le_bytes().to_vec();
     for block in &blocks {
-        metadata.push(u8::try_from(block.len()).unwrap_or(u8::MAX));
+        let entry_count = u8::try_from(block.len())
+            .map_err(|_| LearningError::InvalidData("learning metadata entry count overflow"))?;
+        metadata.push(entry_count);
         for index in block {
             let record = &records[*index];
             metadata.extend(record.last_used_day.to_le_bytes());
@@ -620,13 +625,13 @@ fn encode_files(records: &[LearningRecord], character_ids: &CharacterIdMap) -> E
     let shards = blocks
         .chunks(SHARD_SIZE)
         .map(|blocks| encode_entry_shard(blocks, records))
-        .collect();
-    EncodedMemory {
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(EncodedMemory {
         louds,
         characters,
         metadata,
         shards,
-    }
+    })
 }
 
 fn encode_louds(bits: &[bool]) -> Vec<u8> {
@@ -646,35 +651,52 @@ fn encode_louds(bits: &[bool]) -> Vec<u8> {
     output
 }
 
-fn encode_entry_shard(blocks: &[Vec<usize>], records: &[LearningRecord]) -> Vec<u8> {
+fn encode_entry_shard(
+    blocks: &[Vec<usize>],
+    records: &[LearningRecord],
+) -> Result<Vec<u8>, LearningError> {
     let payloads = blocks
         .iter()
         .map(|indices| encode_entry_block(indices, records))
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, _>>()?;
     let mut output = Vec::new();
-    output.extend(
-        u16::try_from(payloads.len())
-            .unwrap_or(u16::MAX)
-            .to_le_bytes(),
-    );
-    let mut offset = 2 + payloads.len() * 4;
+    let block_count = u16::try_from(payloads.len())
+        .map_err(|_| LearningError::InvalidData("learning shard block count overflow"))?;
+    output.extend(block_count.to_le_bytes());
+    let mut offset = 2usize
+        .checked_add(
+            payloads
+                .len()
+                .checked_mul(4)
+                .ok_or(LearningError::InvalidData(
+                    "learning shard header size overflow",
+                ))?,
+        )
+        .ok_or(LearningError::InvalidData(
+            "learning shard header size overflow",
+        ))?;
     for payload in &payloads {
-        output.extend(u32::try_from(offset).unwrap_or(u32::MAX).to_le_bytes());
-        offset = offset.saturating_add(payload.len());
+        let encoded_offset = u32::try_from(offset)
+            .map_err(|_| LearningError::InvalidData("learning shard offset overflow"))?;
+        output.extend(encoded_offset.to_le_bytes());
+        offset = offset
+            .checked_add(payload.len())
+            .ok_or(LearningError::InvalidData("learning shard size overflow"))?;
     }
     for payload in payloads {
         output.extend(payload);
     }
-    output
+    Ok(output)
 }
 
-fn encode_entry_block(indices: &[usize], records: &[LearningRecord]) -> Vec<u8> {
+fn encode_entry_block(
+    indices: &[usize],
+    records: &[LearningRecord],
+) -> Result<Vec<u8>, LearningError> {
     let mut output = Vec::new();
-    output.extend(
-        u16::try_from(indices.len())
-            .unwrap_or(u16::MAX)
-            .to_le_bytes(),
-    );
+    let entry_count = u16::try_from(indices.len())
+        .map_err(|_| LearningError::InvalidData("learning block entry count overflow"))?;
+    output.extend(entry_count.to_le_bytes());
     for index in indices {
         let record = &records[*index];
         output.extend(record.entry.left_id.to_le_bytes());
@@ -694,7 +716,7 @@ fn encode_entry_block(indices: &[usize], records: &[LearningRecord]) -> Vec<u8> 
             output.extend(word.as_bytes());
         }
     }
-    output
+    Ok(output)
 }
 
 fn decode_directory(directory: &Path) -> Result<Vec<LearningRecord>, LearningError> {
@@ -1177,7 +1199,7 @@ mod tests {
             count: 3,
         }];
         let directory = temporary_directory("learning-round-trip");
-        let files = encode_files(&records, &character_ids());
+        let files = encode_files(&records, &character_ids()).unwrap();
         write_encoded_files(&directory, &files);
         let decoded = decode_directory(&directory).unwrap();
         fs::remove_dir_all(directory).unwrap();
@@ -1356,7 +1378,7 @@ mod tests {
                 count: 1,
             })
             .collect::<Vec<_>>();
-        write_encoded_files(&directory, &encode_files(&records, &character_ids()));
+        write_encoded_files(&directory, &encode_files(&records, &character_ids()).unwrap());
 
         let recovered =
             LearningMemory::open(&directory, LearningMode::OnlyOutput, 128, character_ids())
@@ -1396,5 +1418,45 @@ mod tests {
         assert!(learned.iter().any(|entry| entry.word == "は"));
         assert!(learned.iter().any(|entry| entry.word == "今日は"));
         assert!(!learned.iter().any(|entry| entry.word == "今日"));
+    }
+
+    #[test]
+    fn save_records_recovers_lingering_pause_and_fails_when_backup_is_missing() {
+        let directory = temporary_directory("pause-guard");
+        let memory = LearningMemory::open(
+            &directory,
+            LearningMode::InputAndOutput,
+            128,
+            character_ids(),
+        )
+        .unwrap();
+        let initial = Candidate::single(
+            "初期".into(),
+            -10.0,
+            crate::ComposingCount::Surface(3),
+            501,
+            vec![entry("初期", "ショキ")],
+        );
+        memory.learn(&initial).unwrap();
+        memory.commit().unwrap();
+
+        // Simulate a lingering .pause whose backup file is missing: saving must fail
+        // before overwriting any remaining .2 backups or live files.
+        fs::write(directory.join(PAUSE_FILE), []).unwrap();
+        fs::remove_file(directory.join(format!("{LOUDS_FILE}.2"))).unwrap();
+        let next = Candidate::single(
+            "次回".into(),
+            -10.0,
+            crate::ComposingCount::Surface(3),
+            501,
+            vec![entry("次回", "ジカイ")],
+        );
+        memory.learn(&next).unwrap();
+        assert!(memory.commit().is_err());
+
+        // Live files must remain intact and decodable.
+        let decoded = decode_directory(&directory).unwrap();
+        assert!(decoded.iter().any(|record| record.entry.word == "初期"));
+        fs::remove_dir_all(directory).unwrap();
     }
 }

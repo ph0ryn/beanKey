@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use beankey_converter::{
-    EfficientNGram, NGramError, ZenzInferenceError, ZenzInferenceSequence, ZenzLanguageModel,
-    ZenzPersonalization,
+    EfficientNGram, NGramError, ReferenceLanguageModel, ZenzInferenceError, ZenzInferenceSequence,
+    ZenzLanguageModel, ZenzPersonalization,
 };
 use beankey_llama::{CancellationFlag, LlamaContext, LlamaError, LlamaSequence};
 
@@ -220,6 +220,28 @@ impl SharedZenzModel {
             connection: connection.clone(),
             model,
         })
+    }
+}
+
+impl ReferenceLanguageModel for SharedZenzModel {
+    fn vocabulary_size(&self) -> usize {
+        self.vocabulary_size
+    }
+
+    fn eos_token(&self) -> i32 {
+        self.eos_token
+    }
+
+    fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<i32>, ZenzInferenceError> {
+        self.lock()?.tokenize(text, add_special)
+    }
+
+    fn token_to_piece(&self, token: i32) -> Result<Vec<u8>, ZenzInferenceError> {
+        self.lock()?.token_to_piece(token)
+    }
+
+    fn next_logits(&self, tokens: &[i32]) -> Result<Vec<f32>, ZenzInferenceError> {
+        self.lock()?.next_logits(tokens)
     }
 }
 

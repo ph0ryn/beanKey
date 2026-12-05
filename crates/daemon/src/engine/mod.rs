@@ -16,7 +16,7 @@ use beankey_converter::{
     NormalConverter, PostCompositionPrediction, PostCompositionPredictor, PredictionMode,
     RequestOptions, SelectionError, ZenzConversionCache, ZenzConversionError,
     ZenzConversionOptions, ZenzEvaluator, ZenzLanguageModel, ZenzVersionConfig, convert,
-    experimental_typo_correction, to_hiragana,
+    experimental_typo_correction_with_reference, to_hiragana,
 };
 
 use crate::config::{DaemonConfig, LearningConfig};
@@ -299,24 +299,8 @@ impl Engine {
                         );
                     }
                 };
-                let mut conversion = ConversionSession::new();
-                conversion.import_dynamic_user_dictionary(
-                    resources.user_dictionary.as_ref().clone(),
-                    resources.desktop_shortcuts.clone(),
-                );
-                if let Some(path) = &resources.user_dictionary_directory
-                    && let Err(error) = conversion.update_user_dictionary_path(path.clone())
-                {
-                    return protocol_error(
-                        request_id,
-                        session_id,
-                        Code::Internal,
-                        format!("user dictionary initialization failed: {error}"),
-                    );
-                }
-                if let Some(provider) = &resources.foreign_completion_provider {
-                    conversion.set_foreign_completion_provider(provider.clone());
-                }
+                let mut conversion =
+                    ConversionSession::with_environment(resources.conversion_environment.clone());
                 if let Some(memory) = &resources.learning_memory
                     && let Err(error) = conversion.set_learning_memory(memory.clone())
                 {
@@ -543,14 +527,13 @@ impl SessionContext<'_> {
                 "LM typo correction is disabled".into(),
             ));
         }
-        let mut model = self.resources.lm_typo_ngram.clone();
-        let model = model.as_mut().ok_or_else(|| {
+        let model = self.resources.lm_typo_ngram.as_deref().ok_or_else(|| {
             (
                 Code::Internal,
                 "N-gram model is unavailable for LM typo correction".into(),
             )
         })?;
-        match experimental_typo_correction(
+        match experimental_typo_correction_with_reference(
             model,
             session.surrounding.left.as_deref().unwrap_or(""),
             composing,
@@ -1333,24 +1316,30 @@ impl SessionContext<'_> {
             session.backspace_correction = None;
         }
         let segment_request = session.segment_surface_count.is_some();
-        if segment_request {
-            session
-                .conversion
-                .begin_segment_request(&self.resources.tables);
-        }
-        let result = self.request_candidates_for_active_target(
-            session,
-            request_rich_candidates,
-            left_context,
-        );
-        if segment_request {
-            session.conversion.end_segment_request();
-            if result.is_ok() {
-                for candidate in &mut session.display_candidates {
-                    candidate.remainder = session
-                        .conversion
-                        .remaining_after_candidate(&candidate.candidate, &self.resources.tables);
-                }
+        let mut conversion = std::mem::take(&mut session.conversion);
+        let result = if segment_request {
+            conversion.with_segment_request(&self.resources.tables, |conversion| {
+                self.request_candidates_for_active_target(
+                    conversion,
+                    session,
+                    request_rich_candidates,
+                    left_context,
+                )
+            })
+        } else {
+            self.request_candidates_for_active_target(
+                &mut conversion,
+                session,
+                request_rich_candidates,
+                left_context,
+            )
+        };
+        session.conversion = conversion;
+        if segment_request && result.is_ok() {
+            for candidate in &mut session.display_candidates {
+                candidate.remainder = session
+                    .conversion
+                    .remaining_after_candidate(&candidate.candidate, &self.resources.tables);
             }
         }
         result
@@ -1358,11 +1347,12 @@ impl SessionContext<'_> {
 
     fn request_candidates_for_active_target(
         &mut self,
+        conversion: &mut ConversionSession,
         session: &mut SessionState,
         request_rich_candidates: bool,
         left_context: Option<&str>,
     ) -> SessionRequestResult<()> {
-        session.conversion.refresh_learning().map_err(|error| {
+        conversion.refresh_learning().map_err(|error| {
             (
                 Code::Internal,
                 format!("learning memory refresh failed: {error}"),
@@ -1384,8 +1374,8 @@ impl SessionContext<'_> {
                 // One lock covers the whole neural conversion and prediction burst;
                 // IPC and session finalization stay outside it.
                 let mut model = shared_model.lock_scoped(self.zenz_cancellation)?;
-                let evaluated_candidate = convert(
-                    &mut session.conversion,
+                let outcome = convert(
+                    conversion,
                     &converter,
                     &self.resources.tables,
                     &mut model,
@@ -1402,7 +1392,7 @@ impl SessionContext<'_> {
                 let prediction_override = if self.resources.zenz_predictive_input
                     && session.request_options.japanese_prediction != PredictionMode::Disabled
                 {
-                    Some(session.conversion.request_zenz_prediction(
+                    Some(conversion.request_zenz_prediction(
                         &converter,
                         &self.resources.tables,
                         &mut model,
@@ -1419,15 +1409,14 @@ impl SessionContext<'_> {
                     None
                 };
                 drop(model);
-                let result = session
-                    .conversion
-                    .finalize_zenz_request_with_prediction_override(
-                        &converter,
-                        &self.resources.tables,
-                        session.request_options.clone(),
-                        prediction_override,
-                    )?;
-                Ok((result, evaluated_candidate))
+                let result = conversion.finalize_zenz_request_with_prediction_override(
+                    &converter,
+                    &self.resources.tables,
+                    session.request_options.clone(),
+                    outcome.candidates,
+                    prediction_override,
+                )?;
+                Ok((result, outcome.evaluated))
             },
         );
         let zenz_result = match zenz_result {
@@ -1440,7 +1429,7 @@ impl SessionContext<'_> {
                 // regenerate from the full composition without retrying inference.
                 // The next request still tries inference (including personalization).
                 session.zenz_cache = ZenzConversionCache::default();
-                session.conversion.discard_zenz_inference_state();
+                conversion.discard_zenz_inference_state();
                 None
             }
             Some(Err(error)) => {
@@ -1454,8 +1443,7 @@ impl SessionContext<'_> {
         let (result, evaluated_candidate) = if let Some(result) = zenz_result {
             result
         } else {
-            let result = session
-                .conversion
+            let result = conversion
                 .request(
                     &converter,
                     &self.resources.tables,
@@ -1473,9 +1461,9 @@ impl SessionContext<'_> {
             && session.input_mode == InputMode::Composing
             && session.input_language == InputLanguage::Japanese
             && session.segment_surface_count.is_none()
-            && session.conversion.composing().is_at_end()
+            && conversion.composing().is_at_end()
             && !session.last_was_backspace
-            && session.conversion.composing().surface_graphemes().len() > 1
+            && conversion.composing().surface_graphemes().len() > 1
         {
             result.main_results.first().cloned()
         } else {
@@ -1484,16 +1472,13 @@ impl SessionContext<'_> {
         let candidates = if session.segment_surface_count.is_some() {
             result.main_results.clone()
         } else {
-            session
-                .conversion
-                .desktop_candidates(&result, &self.resources.tables)
+            conversion.desktop_candidates(&result, &self.resources.tables)
         };
         session.display_candidates = candidates
             .into_iter()
             .map(|candidate| {
-                let remainder = session
-                    .conversion
-                    .remaining_after_candidate(&candidate, &self.resources.tables);
+                let remainder =
+                    conversion.remaining_after_candidate(&candidate, &self.resources.tables);
                 let annotation = if evaluated_candidate.as_ref().is_some_and(|evaluated| {
                     candidate.composing_count == evaluated.composing_count
                         && candidate.entries == evaluated.entries
@@ -1513,8 +1498,7 @@ impl SessionContext<'_> {
             .main_results
             .first()
             .filter(|preview| {
-                session
-                    .conversion
+                conversion
                     .remaining_after_candidate(preview, &self.resources.tables)
                     .is_empty()
             })
@@ -1525,7 +1509,7 @@ impl SessionContext<'_> {
                 })
             });
         session.additional_candidate_count = 0;
-        session.prediction = input_prediction(session, &result);
+        session.prediction = input_prediction(session, conversion, &result);
         if let Some(live_candidate) = &live_candidate
             && let Some(index) = session.display_candidates.iter().position(|candidate| {
                 candidate.candidate.text == live_candidate.text

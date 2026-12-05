@@ -184,11 +184,11 @@ fn keeps_accepted_zenz_spelling_and_releases_it_after_editing_or_committing() {
     assert!(session.accept_prediction_candidate(&accepted, &tables));
     for continuation in ["", "にまがる"] {
         session.insert_str(continuation, InputStyle::Direct, &tables);
-        session
+        let candidates = session
             .request_zenz_draft(&converter, &tables, 3, &PrefixConstraint::default())
             .unwrap();
         let result = session
-            .finalize_zenz_request(&converter, &tables, options.clone())
+            .finalize_zenz_request(&converter, &tables, options.clone(), candidates)
             .unwrap();
         assert!(!result.main_results.is_empty());
         assert!(
@@ -270,11 +270,11 @@ fn retains_an_expanded_template_prefix_in_following_predictions() {
         .find(|candidate| candidate.text == "7")
         .unwrap();
     assert!(session.accept_prediction_candidate(&accepted, &tables));
-    session
+    let candidates = session
         .request_zenz_draft(&converter, &tables, 3, &PrefixConstraint::default())
         .unwrap();
     let result = session
-        .finalize_zenz_request(&converter, &tables, options)
+        .finalize_zenz_request(&converter, &tables, options, candidates)
         .unwrap();
     assert_eq!(result.main_results[0].text, "7");
     assert!(!result.main_results[0].is_learning_target);
@@ -303,18 +303,18 @@ fn does_not_restore_an_accepted_spelling_after_converting_a_shorter_segment() {
     assert!(session.accept_prediction_candidate(&accepted, &tables));
     session.insert_str("にまがる", InputStyle::Direct, &tables);
     session.move_cursor(-5);
-    session.begin_segment_request(&tables);
-    assert_eq!(session.composing().surface(), "ひだ");
-    session
-        .request_zenz_draft(&converter, &tables, 3, &PrefixConstraint::default())
-        .unwrap();
-    session.end_segment_request();
+    session.with_segment_request(&tables, |segment| {
+        assert_eq!(segment.composing().surface(), "ひだ");
+        segment
+            .request_zenz_draft(&converter, &tables, 3, &PrefixConstraint::default())
+            .unwrap();
+    });
     session.move_cursor(5);
-    session
+    let candidates = session
         .request_zenz_draft(&converter, &tables, 3, &PrefixConstraint::default())
         .unwrap();
     let result = session
-        .finalize_zenz_request(&converter, &tables, RequestOptions::default())
+        .finalize_zenz_request(&converter, &tables, RequestOptions::default(), candidates)
         .unwrap();
     assert!(
         result

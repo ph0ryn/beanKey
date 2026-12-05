@@ -1,12 +1,13 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::kana::to_katakana;
-use crate::zenz::tokenize_for_model;
+use crate::zenz::{ZenzPromptBuilder, tokenize_reference_for_model};
 use crate::{
     ComposingText, InputPiece, InputStyle, InputTable, InputTableRegistry, KeyElement,
-    ValueElement, ZenzInferenceError, ZenzLanguageModel, ZenzPromptBuilder,
+    ReferenceLanguageModel, ValueElement, ZenzInferenceError, ZenzLanguageModel,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -73,7 +74,7 @@ struct GenerationMode<'a> {
 }
 
 struct LmScorer<'a> {
-    model: &'a mut dyn ZenzLanguageModel,
+    model: &'a dyn ReferenceLanguageModel,
     prompt_tokens: Vec<i32>,
     token_cache: HashMap<String, Vec<i32>>,
     distribution_cache: HashMap<Vec<i32>, Vec<f32>>,
@@ -82,8 +83,11 @@ struct LmScorer<'a> {
 }
 
 impl<'a> LmScorer<'a> {
-    fn new(model: &'a mut dyn ZenzLanguageModel, prompt: &str) -> Result<Self, ZenzInferenceError> {
-        let prompt_tokens = tokenize_for_model(model, prompt, false)?;
+    fn new(
+        model: &'a dyn ReferenceLanguageModel,
+        prompt: &str,
+    ) -> Result<Self, ZenzInferenceError> {
+        let prompt_tokens = tokenize_reference_for_model(model, prompt, false)?;
         Ok(Self {
             model,
             prompt_tokens,
@@ -98,7 +102,7 @@ impl<'a> LmScorer<'a> {
         if let Some(tokens) = self.token_cache.get(text) {
             return Ok(tokens.clone());
         }
-        let tokens = tokenize_for_model(self.model, text, false)?;
+        let tokens = tokenize_reference_for_model(self.model, text, false)?;
         self.token_cache.insert(text.to_owned(), tokens.clone());
         Ok(tokens)
     }
@@ -250,8 +254,63 @@ impl<'a> LmScorer<'a> {
     }
 }
 
+/// Adapts a mutable decoder to the read-only scoring interface for one call.
+struct MutableLanguageModel<'a> {
+    model: RefCell<&'a mut dyn ZenzLanguageModel>,
+}
+
+impl<'a> MutableLanguageModel<'a> {
+    fn new(model: &'a mut dyn ZenzLanguageModel) -> Self {
+        Self {
+            model: RefCell::new(model),
+        }
+    }
+}
+
+impl ReferenceLanguageModel for MutableLanguageModel<'_> {
+    fn vocabulary_size(&self) -> usize {
+        self.model.borrow().vocabulary_size()
+    }
+
+    fn eos_token(&self) -> i32 {
+        self.model.borrow().eos_token()
+    }
+
+    fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<i32>, ZenzInferenceError> {
+        self.model.borrow_mut().tokenize(text, add_special)
+    }
+
+    fn token_to_piece(&self, token: i32) -> Result<Vec<u8>, ZenzInferenceError> {
+        self.model.borrow_mut().token_to_piece(token)
+    }
+
+    fn next_logits(&self, tokens: &[i32]) -> Result<Vec<f32>, ZenzInferenceError> {
+        self.model.borrow_mut().next_logits(tokens)
+    }
+}
+
 pub fn experimental_typo_correction(
     model: &mut dyn ZenzLanguageModel,
+    left_context: &str,
+    composing: &ComposingText,
+    input_style: &InputStyle,
+    tables: &InputTableRegistry,
+    config: &LmTypoConfig,
+) -> Result<Vec<LmTypoCandidate>, ZenzInferenceError> {
+    experimental_typo_correction_with_reference(
+        &MutableLanguageModel::new(model),
+        left_context,
+        composing,
+        input_style,
+        tables,
+        config,
+    )
+}
+
+/// Runs typo correction against a read-only model, so an `Arc<NGramLanguageModel>`
+/// can be used without serializing every correction behind a mutex.
+pub fn experimental_typo_correction_with_reference(
+    model: &dyn ReferenceLanguageModel,
     left_context: &str,
     composing: &ComposingText,
     input_style: &InputStyle,

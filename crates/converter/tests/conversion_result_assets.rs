@@ -23,7 +23,7 @@ fn assembles_a_zenz_predictive_input_override() {
 
     let mut session = ConversionSession::new();
     session.insert_str("kyo", InputStyle::RomanToKana, &tables);
-    session
+    let candidates = session
         .request_zenz_draft(&converter, &tables, 2, &PrefixConstraint::default())
         .unwrap();
     let result = session
@@ -34,6 +34,7 @@ fn assembles_a_zenz_predictive_input_override() {
                 japanese_prediction: PredictionMode::Manual,
                 ..RequestOptions::default()
             },
+            candidates,
             Some(prediction_override.clone()),
         )
         .unwrap();

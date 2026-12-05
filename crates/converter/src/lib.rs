@@ -1,4 +1,5 @@
 mod dictionary;
+mod error;
 mod foreign;
 mod input;
 mod kana;
@@ -8,6 +9,7 @@ mod lm_typo;
 mod ngram;
 mod post_prediction;
 mod session;
+mod shortcut;
 mod special;
 mod template;
 mod text_replacer;
@@ -17,8 +19,9 @@ mod zenz;
 pub use dictionary::{
     CharacterIdMap, DictionaryBinaryError, DictionaryEntry, DictionaryError, DictionaryMatch,
     DictionaryMetadata, DictionaryStore, Louds, LoudsError, MeaningMatrix, UserDictionary,
-    escaped_identifier, parse_connection_cost_line, parse_entry_block, parse_entry_shard,
+    escaped_identifier, parse_connection_cost_line, parse_entry_shard,
 };
+pub use error::ConversionError;
 pub use foreign::{
     ForeignCompletionProvider, ForeignLanguage, HunspellCompleter, HunspellError, KeyboardLanguage,
 };
@@ -28,27 +31,33 @@ pub use input::{
     InputTableExportError, InputTableId, InputTableRegistry, KeyElement, ValueElement,
 };
 pub use kana::{to_hiragana, to_katakana};
-pub use lattice::{Candidate, ConversionContext, LatticeRange, NormalConverter};
+pub use lattice::{Candidate, ConversionContext, NormalConverter};
 pub use learning::{LearningError, LearningMemory, LearningMode};
-pub use lm_typo::{LmTypoCandidate, LmTypoConfig, experimental_typo_correction};
+pub use lm_typo::{
+    LmTypoCandidate, LmTypoConfig, experimental_typo_correction,
+    experimental_typo_correction_with_reference,
+};
 pub use ngram::{EfficientNGram, NGramError, NGramLanguageModel, ZenzTokenizer};
 pub use post_prediction::{
     PostCompositionPrediction, PostCompositionPredictor, PostPredictionKind,
 };
 pub use session::{
-    ConversionResult, ConversionSession, PredictionMode, RequestOptions, SelectionError,
-    TextTransform, TypoCorrectionMode, ZenzPredictionError,
+    ConversionEnvironment, ConversionResult, ConversionSession, PredictionMode, RequestOptions,
+    SelectionError, TextTransform, TypoCorrectionMode,
+};
+pub use shortcut::{
+    DESKTOP_GENERAL_MEANING_ID, DESKTOP_PROPER_NOUN_ID, DESKTOP_USER_DICTIONARY_VALUE,
+    default_user_dictionary, dynamic_shortcuts, user_dictionary_entry,
 };
 pub use special::{special_candidates, typographical_candidates};
 pub use template::expand_templates;
 pub use text_replacer::{ReplacementCandidate, TextReplacer, TextReplacerError, TextSearchResult};
 pub use zenz::{
-    ALIGNMENT_SEPARATOR, AlternativeConstraint, CandidateEvaluation, DEFAULT_INFERENCE_LIMIT,
-    FixedPrefix, PrefixConstraint, TokenProbabilityModel, ZenzConversionCache, ZenzConversionError,
-    ZenzConversionOptions, ZenzEvaluationRequest, ZenzEvaluator, ZenzInferenceError,
-    ZenzInferenceSequence, ZenzInputGenerationRequest, ZenzLanguageModel, ZenzPersonalization,
-    ZenzPromptBuilder, ZenzV2Config, ZenzV3Config, ZenzVersionConfig, convert, evaluate_candidate,
-    generate_next_input,
+    DEFAULT_INFERENCE_LIMIT, FixedPrefix, PrefixConstraint, ReferenceLanguageModel,
+    TokenProbabilityModel, ZenzConversionCache, ZenzConversionError, ZenzConversionOptions,
+    ZenzConversionOutcome, ZenzEvaluator, ZenzInferenceError, ZenzInferenceSequence,
+    ZenzInputGenerationRequest, ZenzLanguageModel, ZenzPersonalization, ZenzV2Config, ZenzV3Config,
+    ZenzVersionConfig, convert,
 };
 
 pub fn to_full_width(value: &str) -> String {

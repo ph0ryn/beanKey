@@ -13,7 +13,7 @@ mod conversion;
 pub(crate) use conversion::convert_composing;
 pub use conversion::{
     DEFAULT_INFERENCE_LIMIT, ZenzConversionCache, ZenzConversionError, ZenzConversionOptions,
-    convert,
+    ZenzConversionOutcome, convert,
 };
 
 const INPUT_TAG: char = '\u{EE00}';
@@ -309,6 +309,20 @@ pub trait ZenzLanguageModel {
         }
         Ok(logits)
     }
+}
+
+/// Read-only language model interface.
+///
+/// Models whose tokenizer and probability tables are immutable implement this
+/// trait so a single instance can be shared through `Arc` and queried from
+/// several conversions concurrently. Mutable decoders keep using
+/// [`ZenzLanguageModel`] behind the daemon's exclusive model guard.
+pub trait ReferenceLanguageModel {
+    fn vocabulary_size(&self) -> usize;
+    fn eos_token(&self) -> i32;
+    fn tokenize(&self, text: &str, add_special: bool) -> Result<Vec<i32>, ZenzInferenceError>;
+    fn token_to_piece(&self, token: i32) -> Result<Vec<u8>, ZenzInferenceError>;
+    fn next_logits(&self, tokens: &[i32]) -> Result<Vec<f32>, ZenzInferenceError>;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -665,6 +679,7 @@ fn prepend_fixed(
     }
 }
 
+#[cfg(test)]
 pub fn evaluate_candidate(
     model: &mut dyn ZenzLanguageModel,
     request: ZenzEvaluationRequest<'_>,
@@ -1015,6 +1030,14 @@ pub(crate) fn normalize_for_model(value: &str) -> String {
 
 pub(crate) fn tokenize_for_model(
     model: &mut dyn ZenzLanguageModel,
+    value: &str,
+    add_special: bool,
+) -> Result<Vec<i32>, ZenzInferenceError> {
+    model.tokenize(&normalize_for_model(value), add_special)
+}
+
+pub(crate) fn tokenize_reference_for_model(
+    model: &dyn ReferenceLanguageModel,
     value: &str,
     add_special: bool,
 ) -> Result<Vec<i32>, ZenzInferenceError> {

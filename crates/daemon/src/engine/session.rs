@@ -240,18 +240,19 @@ pub(super) fn suffix_edit_prediction(
 
 pub(super) fn input_prediction(
     session: &SessionState,
+    conversion: &ConversionSession,
     result: &ConversionResult,
 ) -> Option<InputPrediction> {
     if let Some((display, target)) = &session.backspace_correction
         && let Some(prediction) =
-            suffix_edit_prediction(&session.conversion.composing().surface(), target, display)
+            suffix_edit_prediction(&conversion.composing().surface(), target, display)
     {
         return Some(prediction);
     }
     if session.request_options.japanese_prediction != PredictionMode::Manual {
         return None;
     }
-    let surface = session.conversion.composing().surface();
+    let surface = conversion.composing().surface();
     let mut target = surface.as_str();
     let mut delete_count = 0;
     if surface

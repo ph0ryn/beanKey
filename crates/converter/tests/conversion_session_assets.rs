@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use beankey_converter::{
-    ComposingCount, ConversionSession, DictionaryStore, InputStyle, InputTableId,
+    Candidate, ComposingCount, ConversionSession, DictionaryStore, InputStyle, InputTableId,
     InputTableRegistry, NormalConverter, TextTransform,
 };
 
@@ -86,42 +86,24 @@ fn remaining_text_matches_prefix_completion_without_changing_the_session() {
                     }
                     2 => session.insert_str("きゃ", InputStyle::Direct, &tables),
                     3 => session.delete_backward(1, &tables),
-                    4 => session.begin_segment_request(&tables),
-                    5 => session.end_segment_request(),
+                    4 => {
+                        session.with_segment_request(&tables, |segment| {
+                            assert_remaining_text(
+                                segment,
+                                &mut candidate,
+                                &tables,
+                                &format!("style={style:?}, input={input:?}, stage={stage}"),
+                            );
+                        });
+                    }
                     _ => {}
                 }
-                let original = session.composing().clone();
-                let surface_len = original.surface_graphemes().len();
-                let counts = (0..=surface_len + 1)
-                    .map(ComposingCount::Surface)
-                    .chain([ComposingCount::Surface(usize::MAX)])
-                    .chain((0..=original.input().len()).map(ComposingCount::Input))
-                    .chain([
-                        ComposingCount::Composite(
-                            Box::new(ComposingCount::Surface(1)),
-                            Box::new(ComposingCount::Surface(1)),
-                        ),
-                        ComposingCount::Composite(
-                            Box::new(ComposingCount::Input(1)),
-                            Box::new(ComposingCount::Surface(1)),
-                        ),
-                        ComposingCount::Composite(
-                            Box::new(ComposingCount::Surface(1)),
-                            Box::new(ComposingCount::Input(1)),
-                        ),
-                    ]);
-                for count in counts {
-                    candidate.composing_count = count.clone();
-                    let mut completed = original.clone();
-                    completed.complete_prefix(count, &tables);
-                    assert_eq!(
-                        session.remaining_after_candidate(&candidate, &tables),
-                        completed.surface(),
-                        "style={style:?}, input={input:?}, stage={stage}, count={:?}",
-                        candidate.composing_count,
-                    );
-                    assert_eq!(session.composing(), &original);
-                }
+                assert_remaining_text(
+                    &session,
+                    &mut candidate,
+                    &tables,
+                    &format!("style={style:?}, input={input:?}, stage={stage}"),
+                );
             }
         }
     }
@@ -168,4 +150,44 @@ fn partially_commits_the_first_clause_and_converts_the_remainder() {
 
     let remaining = session.request_candidates(&converter, &tables, 10).unwrap();
     assert!(remaining.iter().any(|candidate| candidate.text == "猫"));
+}
+
+fn assert_remaining_text(
+    session: &ConversionSession,
+    candidate: &mut Candidate,
+    tables: &InputTableRegistry,
+    label: &str,
+) {
+    let original = session.composing().clone();
+    let surface_len = original.surface_graphemes().len();
+    let counts = (0..=surface_len + 1)
+        .map(ComposingCount::Surface)
+        .chain([ComposingCount::Surface(usize::MAX)])
+        .chain((0..=original.input().len()).map(ComposingCount::Input))
+        .chain([
+            ComposingCount::Composite(
+                Box::new(ComposingCount::Surface(1)),
+                Box::new(ComposingCount::Surface(1)),
+            ),
+            ComposingCount::Composite(
+                Box::new(ComposingCount::Input(1)),
+                Box::new(ComposingCount::Surface(1)),
+            ),
+            ComposingCount::Composite(
+                Box::new(ComposingCount::Surface(1)),
+                Box::new(ComposingCount::Input(1)),
+            ),
+        ]);
+    for count in counts {
+        candidate.composing_count = count.clone();
+        let mut completed = original.clone();
+        completed.complete_prefix(count, tables);
+        assert_eq!(
+            session.remaining_after_candidate(candidate, tables),
+            completed.surface(),
+            "{label}, count={:?}",
+            candidate.composing_count,
+        );
+        assert_eq!(session.composing(), &original);
+    }
 }

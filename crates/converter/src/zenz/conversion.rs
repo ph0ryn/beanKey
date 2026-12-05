@@ -2,11 +2,11 @@ use std::error::Error;
 use std::fmt;
 
 use crate::kana::to_katakana;
+use crate::zenz::{AlternativeConstraint, CandidateEvaluation, ZenzEvaluationRequest};
 use crate::{
-    Candidate, CandidateEvaluation, ComposingText, ConversionSession, DictionaryError,
-    DictionaryMetadata, InputTableRegistry, NormalConverter, PrefixConstraint,
-    ZenzEvaluationRequest, ZenzEvaluator, ZenzInferenceError, ZenzLanguageModel,
-    ZenzPersonalization, ZenzVersionConfig,
+    Candidate, ComposingText, ConversionError, ConversionSession, DictionaryMetadata,
+    InputTableRegistry, NormalConverter, PrefixConstraint, ZenzEvaluator, ZenzInferenceError,
+    ZenzLanguageModel, ZenzPersonalization, ZenzVersionConfig,
 };
 
 pub const DEFAULT_INFERENCE_LIMIT: usize = 10;
@@ -67,16 +67,22 @@ impl ZenzConversionCache {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ZenzConversionOutcome {
+    pub evaluated: Option<Candidate>,
+    pub candidates: Vec<Candidate>,
+}
+
 #[derive(Debug)]
 pub enum ZenzConversionError {
-    Dictionary(DictionaryError),
+    Conversion(ConversionError),
     Inference(ZenzInferenceError),
 }
 
 impl fmt::Display for ZenzConversionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Dictionary(error) => error.fmt(formatter),
+            Self::Conversion(error) => error.fmt(formatter),
             Self::Inference(error) => error.fmt(formatter),
         }
     }
@@ -85,15 +91,15 @@ impl fmt::Display for ZenzConversionError {
 impl Error for ZenzConversionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Dictionary(error) => Some(error),
+            Self::Conversion(error) => Some(error),
             Self::Inference(error) => Some(error),
         }
     }
 }
 
-impl From<DictionaryError> for ZenzConversionError {
-    fn from(value: DictionaryError) -> Self {
-        Self::Dictionary(value)
+impl From<ConversionError> for ZenzConversionError {
+    fn from(value: ConversionError) -> Self {
+        Self::Conversion(value)
     }
 }
 
@@ -104,15 +110,15 @@ impl From<ZenzInferenceError> for ZenzConversionError {
 }
 
 pub fn convert(
-    session: &mut ConversionSession,
+    session: &ConversionSession,
     converter: &NormalConverter<'_>,
     tables: &InputTableRegistry,
     model: &mut dyn ZenzLanguageModel,
     evaluator: &mut ZenzEvaluator,
     cache: &mut ZenzConversionCache,
     options: ZenzConversionOptions<'_>,
-) -> Result<Option<Candidate>, ZenzConversionError> {
-    let (evaluated, candidates) = convert_composing(
+) -> Result<ZenzConversionOutcome, ZenzConversionError> {
+    convert_composing(
         session,
         session.composing(),
         session.zenz_model_composing(),
@@ -122,9 +128,7 @@ pub fn convert(
         evaluator,
         cache,
         options,
-    )?;
-    session.set_zenz_candidates(candidates);
-    Ok(evaluated)
+    )
 }
 
 /// Runs the re-search loop against an explicit conversion target. Prediction
@@ -140,7 +144,7 @@ pub(crate) fn convert_composing(
     evaluator: &mut ZenzEvaluator,
     cache: &mut ZenzConversionCache,
     options: ZenzConversionOptions<'_>,
-) -> Result<(Option<Candidate>, Vec<Candidate>), ZenzConversionError> {
+) -> Result<ZenzConversionOutcome, ZenzConversionError> {
     let lattice_input = to_katakana(&composing.surface());
     let model_input = to_katakana(&model_composing.surface());
     let input_cursor_position = Some(model_composing.cursor());
@@ -172,20 +176,29 @@ pub(crate) fn convert_composing(
         constructed_candidates.extend(draft.iter().cloned());
         let Some((mut candidate_index, mut candidate)) = best_candidate(&draft) else {
             cache.update(lattice_input, PrefixConstraint::default(), None, None);
-            return Ok((None, inserted_candidates));
+            return Ok(ZenzConversionOutcome {
+                evaluated: None,
+                candidates: inserted_candidates,
+            });
         };
         'review: loop {
             inserted_candidates.insert(0, candidate.clone());
             if remaining_inferences == 0 {
                 cache.update(lattice_input, constraint, Some(candidate), None);
-                return Ok((None, inserted_candidates));
+                return Ok(ZenzConversionOutcome {
+                    evaluated: None,
+                    candidates: inserted_candidates,
+                });
             }
             if defers_evaluation_for_pending_input {
                 let evaluated = (!constraint.is_empty())
                     .then(|| cache.evaluated_satisfying_candidate.clone())
                     .flatten();
                 cache.update(lattice_input, constraint, evaluated.clone(), evaluated);
-                return Ok((None, inserted_candidates));
+                return Ok(ZenzConversionOutcome {
+                    evaluated: None,
+                    candidates: inserted_candidates,
+                });
             }
 
             let evaluation = evaluator.evaluate(
@@ -220,7 +233,10 @@ pub(crate) fn convert_composing(
                         Some(candidate.clone()),
                         Some(candidate.clone()),
                     );
-                    return Ok((Some(candidate), inserted_candidates));
+                    return Ok(ZenzConversionOutcome {
+                        evaluated: Some(candidate),
+                        candidates: inserted_candidates,
+                    });
                 }
                 CandidateEvaluation::FixRequired(bytes) => {
                     let mut next = PrefixConstraint::normalized(
@@ -238,7 +254,10 @@ pub(crate) fn convert_composing(
                     ) {
                         ReviewAction::Fail => {
                             cache.update(lattice_input, PrefixConstraint::default(), None, None);
-                            return Ok((None, inserted_candidates));
+                            return Ok(ZenzConversionOutcome {
+                                evaluated: None,
+                                candidates: inserted_candidates,
+                            });
                         }
                         ReviewAction::Retry(index) => {
                             candidate_index = index;
@@ -264,7 +283,10 @@ pub(crate) fn convert_composing(
                     ) {
                         ReviewAction::Fail => {
                             cache.update(lattice_input, PrefixConstraint::default(), None, None);
-                            return Ok((None, inserted_candidates));
+                            return Ok(ZenzConversionOutcome {
+                                evaluated: None,
+                                candidates: inserted_candidates,
+                            });
                         }
                         ReviewAction::Retry(index) => {
                             candidate_index = index;
@@ -346,8 +368,8 @@ fn insert_rich_candidates(
     tables: &InputTableRegistry,
     inserted: &mut Vec<Candidate>,
     constructed: &[Candidate],
-    alternatives: Vec<crate::AlternativeConstraint>,
-) -> Result<(), DictionaryError> {
+    alternatives: Vec<AlternativeConstraint>,
+) -> Result<(), ConversionError> {
     for alternative in alternatives
         .into_iter()
         .rev()
@@ -485,7 +507,7 @@ mod tests {
 
     #[test]
     fn constrains_a_retried_draft_to_the_model_prefix() {
-        let (dictionary, tables, mut session) = session();
+        let (dictionary, tables, session) = session();
         let converter = NormalConverter::new(&dictionary);
         let mut model = PrefixModel {
             evaluations: 0,
@@ -494,8 +516,8 @@ mod tests {
         let mut evaluator = ZenzEvaluator::default();
         let mut cache = ZenzConversionCache::default();
 
-        convert(
-            &mut session,
+        let outcome = convert(
+            &session,
             &converter,
             &tables,
             &mut model,
@@ -510,14 +532,44 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(session.candidates()[0].text, "箸");
+        assert_eq!(outcome.candidates[0].text, "箸");
         assert_eq!(model.evaluations, 1);
         assert_eq!(cache.constraint_for("ハシデ").bytes, "箸".as_bytes());
     }
 
     #[test]
-    fn returns_the_initial_draft_when_the_inference_limit_is_zero() {
+    fn convert_returns_candidates_without_mutating_the_session() {
         let (dictionary, tables, mut session) = session();
+        let converter = NormalConverter::new(&dictionary);
+        let mut model = PassModel { evaluations: 0 };
+        let mut evaluator = ZenzEvaluator::default();
+        let mut cache = ZenzConversionCache::default();
+
+        let outcome = convert(
+            &session,
+            &converter,
+            &tables,
+            &mut model,
+            &mut evaluator,
+            &mut cache,
+            ZenzConversionOptions {
+                version: &ZenzVersionConfig::default(),
+                request_rich_candidates: false,
+                inference_limit: 1,
+                personalization: None,
+            },
+        )
+        .unwrap();
+
+        assert!(!outcome.candidates.is_empty());
+        assert!(session.candidates().is_empty());
+        session.insert_str("ん", InputStyle::Direct, &tables);
+        assert!(session.candidates().is_empty());
+    }
+
+    #[test]
+    fn returns_the_initial_draft_when_the_inference_limit_is_zero() {
+        let (dictionary, tables, session) = session();
         let converter = NormalConverter::new(&dictionary);
         let mut model = PrefixModel {
             evaluations: 0,
@@ -526,8 +578,8 @@ mod tests {
         let mut evaluator = ZenzEvaluator::default();
         let mut cache = ZenzConversionCache::default();
 
-        convert(
-            &mut session,
+        let outcome = convert(
+            &session,
             &converter,
             &tables,
             &mut model,
@@ -541,8 +593,7 @@ mod tests {
             },
         )
         .unwrap();
-
-        assert!(!session.candidates().is_empty());
+        assert!(!outcome.candidates.is_empty());
         assert_eq!(model.evaluations, 0);
     }
 
@@ -550,7 +601,6 @@ mod tests {
     fn includes_the_internal_composition_cursor_in_the_zenz_prompt() {
         let (dictionary, tables, mut session) = session();
         session.move_cursor(-1);
-        session.begin_segment_request(&tables);
         let converter = NormalConverter::new(&dictionary);
         let mut model = PrefixModel {
             evaluations: 0,
@@ -559,25 +609,26 @@ mod tests {
         let mut evaluator = ZenzEvaluator::default();
         let mut cache = ZenzConversionCache::default();
 
-        convert(
-            &mut session,
-            &converter,
-            &tables,
-            &mut model,
-            &mut evaluator,
-            &mut cache,
-            ZenzConversionOptions {
-                version: &ZenzVersionConfig::V3(ZenzV3Config {
-                    enable_alignment_separator: true,
-                    ..Default::default()
-                }),
-                request_rich_candidates: false,
-                inference_limit: 1,
-                personalization: None,
-            },
-        )
-        .unwrap();
-        session.end_segment_request();
+        session.with_segment_request(&tables, |segment| {
+            convert(
+                segment,
+                &converter,
+                &tables,
+                &mut model,
+                &mut evaluator,
+                &mut cache,
+                ZenzConversionOptions {
+                    version: &ZenzVersionConfig::V3(ZenzV3Config {
+                        enable_alignment_separator: true,
+                        ..Default::default()
+                    }),
+                    request_rich_candidates: false,
+                    inference_limit: 1,
+                    personalization: None,
+                },
+            )
+            .unwrap();
+        });
 
         assert!(
             model
@@ -593,8 +644,7 @@ mod tests {
         let converter = NormalConverter::new(&dictionary);
         let candidates = session
             .request_zenz_draft(&converter, &tables, 2, &PrefixConstraint::default())
-            .unwrap()
-            .to_vec();
+            .unwrap();
         let candidate = candidates[0].clone();
         let mut constraint = PrefixConstraint::new(b"x".to_vec());
 
@@ -625,7 +675,7 @@ mod tests {
         };
 
         convert(
-            &mut session,
+            &session,
             &converter,
             &tables,
             &mut model,
@@ -643,7 +693,7 @@ mod tests {
             1
         );
         let reused = convert(
-            &mut session,
+            &session,
             &converter,
             &tables,
             &mut model,
@@ -654,8 +704,8 @@ mod tests {
         .unwrap();
 
         assert_eq!(model.evaluations, evaluations);
-        assert!(reused.is_none());
-        assert_ne!(session.candidates()[0].text, evaluated.text);
+        assert!(reused.evaluated.is_none());
+        assert_ne!(reused.candidates[0].text, evaluated.text);
         assert_eq!(
             cache
                 .evaluated_satisfying_candidate

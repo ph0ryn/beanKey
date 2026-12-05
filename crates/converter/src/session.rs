@@ -5,19 +5,22 @@ use std::sync::Arc;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::error::ConversionError;
 use crate::foreign::{ForeignCompletionProvider, foreign_predictions};
+use crate::input::trailing_roman_suffix;
 use crate::kana::{to_hiragana, to_katakana};
 use crate::lattice::{to_full_width, to_half_width};
+use crate::shortcut::{DESKTOP_GENERAL_MEANING_ID, DESKTOP_PROPER_NOUN_ID};
 use crate::zenz::{
     ZenzConversionCache, ZenzConversionError, ZenzConversionOptions, ZenzEvaluator,
-    convert_composing,
+    convert_composing, generate_next_input,
 };
 use crate::{
     Candidate, ComposingCount, ComposingText, ConversionContext, DictionaryEntry, DictionaryError,
     DictionaryMetadata, InputElement, InputModifier, InputPiece, InputStyle, InputTableRegistry,
     LearningError, LearningMemory, NormalConverter, PostCompositionPrediction,
     PostCompositionPredictor, PrefixConstraint, UserDictionary, ZenzInferenceError,
-    ZenzInputGenerationRequest, ZenzLanguageModel, ZenzVersionConfig, generate_next_input,
+    ZenzInputGenerationRequest, ZenzLanguageModel, ZenzVersionConfig,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -147,6 +150,125 @@ impl From<LearningError> for SelectionError {
     }
 }
 
+/// Immutable conversion resources shared by every session.
+///
+/// Cloning an environment only clones `Arc`s, so a daemon can open the user
+/// dictionary and the foreign completion provider once and hand the same
+/// resources to each session without copying their entries.
+#[derive(Clone, Default)]
+pub struct ConversionEnvironment {
+    dynamic_user_dictionary: Arc<Vec<DictionaryEntry>>,
+    dynamic_shortcuts: Arc<Vec<DictionaryEntry>>,
+    file_user_dictionary: Arc<UserDictionary>,
+    foreign_completion_provider: Option<Arc<dyn ForeignCompletionProvider>>,
+    additional_dictionary: Arc<Vec<DictionaryEntry>>,
+    shortcuts: Arc<Vec<DictionaryEntry>>,
+}
+
+impl ConversionEnvironment {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds dynamic user dictionary entries and shortcut entries.
+    pub fn with_user_dictionary(
+        mut self,
+        entries: Vec<DictionaryEntry>,
+        shortcuts: Vec<DictionaryEntry>,
+    ) -> Self {
+        self.set_dynamic_user_dictionary(entries, shortcuts);
+        self
+    }
+
+    /// Appends dynamic user dictionary entries, keeping the existing ones.
+    pub fn with_additional_user_dictionary(mut self, entries: Vec<DictionaryEntry>) -> Self {
+        let mut merged = self.dynamic_user_dictionary.as_ref().clone();
+        merged.extend(entries);
+        self.set_dynamic_user_dictionary(merged, self.dynamic_shortcuts.as_ref().clone());
+        self
+    }
+
+    /// Loads the generated user dictionary and shortcut shards from disk.
+    pub fn with_user_dictionary_directory(
+        mut self,
+        path: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, DictionaryError> {
+        self.file_user_dictionary = Arc::new(UserDictionary::open(path)?);
+        self.rebuild_views();
+        Ok(self)
+    }
+
+    pub fn with_foreign_completion_provider(
+        mut self,
+        provider: Arc<dyn ForeignCompletionProvider>,
+    ) -> Self {
+        self.foreign_completion_provider = Some(provider);
+        self
+    }
+
+    /// Dictionary entries merged from dynamic entries and the file dictionary.
+    pub fn additional_dictionary(&self) -> &[DictionaryEntry] {
+        &self.additional_dictionary
+    }
+
+    /// Shortcut entries merged from dynamic shortcuts and the file dictionary.
+    pub fn shortcuts(&self) -> &[DictionaryEntry] {
+        &self.shortcuts
+    }
+
+    pub fn foreign_completion_provider(&self) -> Option<&dyn ForeignCompletionProvider> {
+        self.foreign_completion_provider.as_deref()
+    }
+
+    /// Returns whether both environments share the same immutable backing data.
+    pub fn shares_resources_with(&self, other: &Self) -> bool {
+        let shares_provider = match (
+            &self.foreign_completion_provider,
+            &other.foreign_completion_provider,
+        ) {
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            (None, None) => true,
+            _ => false,
+        };
+        Arc::ptr_eq(
+            &self.dynamic_user_dictionary,
+            &other.dynamic_user_dictionary,
+        ) && Arc::ptr_eq(&self.dynamic_shortcuts, &other.dynamic_shortcuts)
+            && Arc::ptr_eq(&self.file_user_dictionary, &other.file_user_dictionary)
+            && shares_provider
+    }
+
+    fn set_dynamic_user_dictionary(
+        &mut self,
+        mut entries: Vec<DictionaryEntry>,
+        mut shortcuts: Vec<DictionaryEntry>,
+    ) {
+        for entry in entries.iter_mut().chain(shortcuts.iter_mut()) {
+            entry.metadata.insert(DictionaryMetadata::USER_DICTIONARY);
+        }
+        self.dynamic_user_dictionary = Arc::new(entries);
+        self.dynamic_shortcuts = Arc::new(shortcuts);
+        self.rebuild_views();
+    }
+
+    fn rebuild_views(&mut self) {
+        self.additional_dictionary = Arc::new(
+            self.dynamic_user_dictionary
+                .iter()
+                .chain(self.file_user_dictionary.entries())
+                .cloned()
+                .collect(),
+        );
+        self.shortcuts = Arc::new(
+            self.dynamic_shortcuts
+                .iter()
+                .chain(self.file_user_dictionary.shortcuts())
+                .cloned()
+                .collect(),
+        );
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ConversionSession {
     composing: ComposingText,
@@ -154,14 +276,11 @@ pub struct ConversionSession {
     candidates: Vec<Candidate>,
     context: ConversionContext,
     last_committed: Option<Candidate>,
-    user_dictionary: Vec<DictionaryEntry>,
-    user_shortcuts: Vec<DictionaryEntry>,
-    file_user_dictionary: UserDictionary,
+    environment: ConversionEnvironment,
     learning_memory: Option<LearningMemory>,
     stable_prediction_cache: Option<StablePredictionCache>,
     zenz_prediction_cache: Option<ZenzPredictionCache>,
     accepted_prediction: Option<Candidate>,
-    foreign_completion_provider: Option<Arc<dyn ForeignCompletionProvider>>,
 }
 
 #[derive(Clone)]
@@ -190,6 +309,24 @@ struct ZenzPredictionCache {
 impl ConversionSession {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a session that shares the immutable resources of `environment`.
+    pub fn with_environment(environment: ConversionEnvironment) -> Self {
+        Self {
+            environment,
+            ..Self::default()
+        }
+    }
+
+    /// Replaces the immutable resources, releasing any cached candidates.
+    pub fn set_environment(&mut self, environment: ConversionEnvironment) {
+        self.environment = environment;
+        self.candidates.clear();
+    }
+
+    pub fn environment(&self) -> &ConversionEnvironment {
+        &self.environment
     }
 
     pub fn composing(&self) -> &ComposingText {
@@ -287,31 +424,36 @@ impl ConversionSession {
         }
     }
 
-    pub fn begin_segment_request(&mut self, tables: &InputTableRegistry) {
+    /// Runs a conversion request against the segment before the cursor.
+    ///
+    /// The full composition is restored when `request` returns, including on
+    /// error, so a caller cannot leave the session half-way into a segment.
+    pub fn with_segment_request<T>(
+        &mut self,
+        tables: &InputTableRegistry,
+        request: impl FnOnce(&mut Self) -> T,
+    ) -> T {
         if self.full_composing.is_some() || self.composing.is_at_end() {
-            return;
+            return request(self);
         }
         let target = self.composing.prefix_to_cursor(tables);
         self.full_composing = Some(std::mem::replace(&mut self.composing, target));
         self.retain_prediction_prefix();
-    }
-
-    pub fn end_segment_request(&mut self) {
+        let result = request(self);
         if let Some(full) = self.full_composing.take() {
             self.composing = full;
         }
+        result
     }
 
     pub fn import_dynamic_user_dictionary(
         &mut self,
-        mut entries: Vec<DictionaryEntry>,
-        mut shortcuts: Vec<DictionaryEntry>,
+        entries: Vec<DictionaryEntry>,
+        shortcuts: Vec<DictionaryEntry>,
     ) {
-        for entry in entries.iter_mut().chain(shortcuts.iter_mut()) {
-            entry.metadata.insert(DictionaryMetadata::USER_DICTIONARY);
-        }
-        self.user_dictionary = entries;
-        self.user_shortcuts = shortcuts;
+        let environment =
+            std::mem::take(&mut self.environment).with_user_dictionary(entries, shortcuts);
+        self.environment = environment;
         self.candidates.clear();
     }
 
@@ -319,7 +461,8 @@ impl ConversionSession {
         &mut self,
         path: impl Into<std::path::PathBuf>,
     ) -> Result<(), DictionaryError> {
-        self.file_user_dictionary = UserDictionary::open(path)?;
+        self.environment =
+            std::mem::take(&mut self.environment).with_user_dictionary_directory(path)?;
         self.candidates.clear();
         Ok(())
     }
@@ -336,7 +479,8 @@ impl ConversionSession {
         &mut self,
         provider: Arc<dyn ForeignCompletionProvider>,
     ) {
-        self.foreign_completion_provider = Some(provider);
+        self.environment =
+            std::mem::take(&mut self.environment).with_foreign_completion_provider(provider);
         self.candidates.clear();
     }
 
@@ -374,14 +518,6 @@ impl ConversionSession {
             memory.reset()?;
         }
         self.refresh_learning()
-    }
-
-    fn additional_dictionary(&self) -> Vec<DictionaryEntry> {
-        self.user_dictionary
-            .iter()
-            .chain(self.file_user_dictionary.entries())
-            .cloned()
-            .collect()
     }
 
     pub fn insert_str(
@@ -528,16 +664,22 @@ impl ConversionSession {
             let entry = DictionaryEntry {
                 word: text.clone(),
                 ruby: to_katakana(&surface),
-                left_id: 1288,
-                right_id: 1288,
-                meaning_id: 501,
+                left_id: DESKTOP_PROPER_NOUN_ID,
+                right_id: DESKTOP_PROPER_NOUN_ID,
+                meaning_id: DESKTOP_GENERAL_MEANING_ID,
                 base_value: 0.0,
                 adjustment: 0.0,
                 metadata: DictionaryMetadata::default(),
             };
             (
-                Candidate::single(text, 0.0, composing_count.clone(), 501, vec![entry])
-                    .with_learning_target(false),
+                Candidate::single(
+                    text,
+                    0.0,
+                    composing_count.clone(),
+                    DESKTOP_GENERAL_MEANING_ID,
+                    vec![entry],
+                )
+                .with_learning_target(false),
                 annotation,
             )
         })
@@ -549,15 +691,15 @@ impl ConversionSession {
         converter: &NormalConverter<'_>,
         tables: &InputTableRegistry,
         n_best: usize,
-    ) -> Result<&[Candidate], DictionaryError> {
-        let additional = self.additional_dictionary();
+    ) -> Result<&[Candidate], ConversionError> {
+        let additional = self.environment.additional_dictionary();
         let converter = converter.with_learning_memory(self.learning_memory.as_ref());
         self.candidates = converter.convert_with_entries(
             &self.composing,
             tables,
             n_best,
             self.context,
-            &additional,
+            additional,
         )?;
         let mut seen: std::collections::HashSet<_> = self
             .candidates
@@ -587,10 +729,8 @@ impl ConversionSession {
         tables: &InputTableRegistry,
         n_best: usize,
         constraint: &PrefixConstraint,
-    ) -> Result<&[Candidate], DictionaryError> {
-        let candidates = self.zenz_draft(&self.composing, converter, tables, n_best, constraint)?;
-        self.candidates = candidates;
-        Ok(&self.candidates)
+    ) -> Result<Vec<Candidate>, ConversionError> {
+        self.zenz_draft(&self.composing, converter, tables, n_best, constraint)
     }
 
     pub(crate) fn zenz_draft(
@@ -600,26 +740,22 @@ impl ConversionSession {
         tables: &InputTableRegistry,
         n_best: usize,
         constraint: &PrefixConstraint,
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         let constraint = self.constrain_zenz_prefix_for(composing, constraint.clone());
-        let additional = self.additional_dictionary();
+        let additional = self.environment.additional_dictionary();
         let converter = converter.with_learning_memory(self.learning_memory.as_ref());
         if constraint.is_empty() {
-            converter.convert_with_entries(composing, tables, n_best, self.context, &additional)
+            converter.convert_with_entries(composing, tables, n_best, self.context, additional)
         } else {
             converter.convert_with_entries_and_prefix_constraint(
                 composing,
                 tables,
                 n_best,
                 self.context,
-                &additional,
+                additional,
                 &constraint,
             )
         }
-    }
-
-    pub(crate) fn set_zenz_candidates(&mut self, candidates: Vec<Candidate>) {
-        self.candidates = candidates;
     }
 
     /// Drops a partial neural request without losing composition or an accepted
@@ -634,8 +770,11 @@ impl ConversionSession {
         converter: &NormalConverter<'_>,
         tables: &InputTableRegistry,
         options: RequestOptions,
-    ) -> Result<ConversionResult, DictionaryError> {
-        self.finalize_zenz_request_with_prediction_override(converter, tables, options, None)
+        candidates: Vec<Candidate>,
+    ) -> Result<ConversionResult, ConversionError> {
+        self.finalize_zenz_request_with_prediction_override(
+            converter, tables, options, candidates, None,
+        )
     }
 
     pub fn finalize_zenz_request_with_prediction_override(
@@ -643,9 +782,9 @@ impl ConversionSession {
         converter: &NormalConverter<'_>,
         tables: &InputTableRegistry,
         options: RequestOptions,
+        mut full: Vec<Candidate>,
         prediction_override: Option<Vec<Candidate>>,
-    ) -> Result<ConversionResult, DictionaryError> {
-        let mut full = std::mem::take(&mut self.candidates);
+    ) -> Result<ConversionResult, ConversionError> {
         let mut leading_values = full
             .iter()
             .take(5)
@@ -671,9 +810,8 @@ impl ConversionSession {
         converter: &NormalConverter<'_>,
         tables: &InputTableRegistry,
         n_best: usize,
-    ) -> Result<Vec<Candidate>, DictionaryError> {
-        let additional = self.additional_dictionary();
-        self.predictions(converter, tables, n_best, &additional, None)
+    ) -> Result<Vec<Candidate>, ConversionError> {
+        self.predictions(converter, tables, n_best, None)
     }
 
     pub fn predict_next_input_text(
@@ -732,11 +870,9 @@ impl ConversionSession {
         evaluator: &mut ZenzEvaluator,
         left_context: &str,
         options: ZenzConversionOptions<'_>,
-    ) -> Result<Vec<Candidate>, ZenzPredictionError> {
-        let additional = self.additional_dictionary();
+    ) -> Result<Vec<Candidate>, ZenzConversionError> {
         let prefix_text = self.accepted_prediction().map(candidate_dictionary_text);
-        let predictions =
-            self.predictions(converter, tables, 5, &additional, prefix_text.as_deref())?;
+        let predictions = self.predictions(converter, tables, 5, prefix_text.as_deref())?;
         if !predictions.is_empty() {
             return Ok(predictions);
         }
@@ -769,10 +905,11 @@ impl ConversionSession {
         predicted.insert_str(&insert_text, input_style, tables);
         let consumed = self.composing.surface_graphemes().len();
         let mut cache = ZenzConversionCache::default();
-        let (_, candidates) = convert_composing(
+        let outcome = convert_composing(
             self, &predicted, &predicted, converter, tables, model, evaluator, &mut cache, options,
         )?;
-        Ok(candidates
+        Ok(outcome
+            .candidates
             .into_iter()
             .map(|mut candidate| {
                 candidate.composing_count = ComposingCount::Surface(consumed);
@@ -786,15 +923,15 @@ impl ConversionSession {
         converter: &NormalConverter<'_>,
         tables: &InputTableRegistry,
         options: RequestOptions,
-    ) -> Result<ConversionResult, DictionaryError> {
-        let additional = self.additional_dictionary();
+    ) -> Result<ConversionResult, ConversionError> {
+        let additional = self.environment.additional_dictionary();
         let converter = converter.with_learning_memory(self.learning_memory.as_ref());
         let full = converter.convert_with_entries_and_typo(
             &self.composing,
             tables,
             options.n_best,
             self.context,
-            &additional,
+            additional,
             options.typo_correction == TypoCorrectionMode::Enabled,
         )?;
         self.assemble_request(&converter, tables, options, full, None, None)
@@ -808,7 +945,7 @@ impl ConversionSession {
         mut full: Vec<Candidate>,
         prediction_override: Option<Vec<Candidate>>,
         prefix_candidate: Option<Candidate>,
-    ) -> Result<ConversionResult, DictionaryError> {
+    ) -> Result<ConversionResult, ConversionError> {
         let prefix_text = prefix_candidate.as_ref().map(candidate_dictionary_text);
         let matches_prefix = |candidate: &Candidate| {
             prefix_text
@@ -816,7 +953,6 @@ impl ConversionSession {
                 .is_none_or(|prefix| candidate.text.starts_with(prefix))
         };
         full.retain(&matches_prefix);
-        let additional = self.additional_dictionary();
         let mut first_clauses = unique(
             full.iter()
                 .filter_map(Candidate::first_clause_candidate)
@@ -837,29 +973,24 @@ impl ConversionSession {
         } else if let Some(predictions) = prediction_override {
             predictions
         } else {
-            self.predictions(converter, tables, 3, &additional, prefix_text.as_deref())?
+            self.predictions(converter, tables, 3, prefix_text.as_deref())?
         };
         predictions.retain(&matches_prefix);
         let foreign_predictions = if options.foreign_prediction == PredictionMode::Disabled {
             Vec::new()
         } else {
-            self.foreign_completion_provider
-                .as_ref()
+            self.environment
+                .foreign_completion_provider()
                 .map_or_else(Vec::new, |provider| {
-                    foreign_predictions(
-                        &self.composing,
-                        options.keyboard_language,
-                        provider.as_ref(),
-                        -5.0,
-                    )
+                    foreign_predictions(&self.composing, options.keyboard_language, provider, -5.0)
                 })
         };
         let mut leading: Vec<_> = full.iter().take(5).cloned().collect();
         let katakana = to_katakana(&self.composing.surface());
         leading.extend(
-            self.user_shortcuts
+            self.environment
+                .shortcuts()
                 .iter()
-                .chain(self.file_user_dictionary.shortcuts())
                 .filter(|entry| entry.ruby == katakana)
                 .cloned()
                 .map(|entry| {
@@ -1077,9 +1208,8 @@ impl ConversionSession {
         converter: &NormalConverter<'_>,
         tables: &InputTableRegistry,
         n_best: usize,
-        additional: &[DictionaryEntry],
         prefix_text: Option<&str>,
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         if n_best == 0 {
             self.stable_prediction_cache = None;
             return Ok(Vec::new());
@@ -1096,7 +1226,7 @@ impl ConversionSession {
             tables,
             n_best,
             self.context,
-            additional,
+            self.environment.additional_dictionary(),
         )?;
         let mut predictions = unique(stable);
         let mut seen = predictions
@@ -1214,60 +1344,6 @@ impl ZenzPredictionCache {
     }
 }
 
-#[derive(Debug)]
-pub enum ZenzPredictionError {
-    Dictionary(DictionaryError),
-    Inference(ZenzInferenceError),
-}
-
-impl fmt::Display for ZenzPredictionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Dictionary(error) => error.fmt(formatter),
-            Self::Inference(error) => error.fmt(formatter),
-        }
-    }
-}
-
-impl Error for ZenzPredictionError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Dictionary(error) => Some(error),
-            Self::Inference(error) => Some(error),
-        }
-    }
-}
-
-impl From<DictionaryError> for ZenzPredictionError {
-    fn from(value: DictionaryError) -> Self {
-        Self::Dictionary(value)
-    }
-}
-
-impl From<ZenzInferenceError> for ZenzPredictionError {
-    fn from(value: ZenzInferenceError) -> Self {
-        Self::Inference(value)
-    }
-}
-
-impl From<ZenzConversionError> for ZenzPredictionError {
-    fn from(value: ZenzConversionError) -> Self {
-        match value {
-            ZenzConversionError::Dictionary(error) => Self::Dictionary(error),
-            ZenzConversionError::Inference(error) => Self::Inference(error),
-        }
-    }
-}
-
-impl From<ZenzPredictionError> for ZenzConversionError {
-    fn from(value: ZenzPredictionError) -> Self {
-        match value {
-            ZenzPredictionError::Dictionary(error) => Self::Dictionary(error),
-            ZenzPredictionError::Inference(error) => Self::Inference(error),
-        }
-    }
-}
-
 fn predictive_input_source(
     composing: &ComposingText,
     tables: &InputTableRegistry,
@@ -1287,23 +1363,16 @@ fn predictive_input_source(
             dropped_suffix_count: 0,
         };
     }
-    let suffix_count = surface
-        .chars()
-        .rev()
-        .take_while(|character| character.is_ascii_alphabetic())
-        .count();
-    if suffix_count == 0 {
+    let Some(roman) = trailing_roman_suffix(&surface) else {
         return PredictiveInputSource {
             base_surface: surface,
             possible_nexts: Vec::new(),
             dropped_suffix_count: 0,
         };
-    }
-    let suffix_start = surface.len() - suffix_count;
-    let suffix = &surface[suffix_start..];
+    };
     let possible_nexts = tables
         .resolve(style)
-        .map(|table| table.possible_nexts(suffix))
+        .map(|table| table.possible_nexts(roman.suffix))
         .unwrap_or_default();
     if possible_nexts.is_empty() {
         PredictiveInputSource {
@@ -1313,9 +1382,9 @@ fn predictive_input_source(
         }
     } else {
         PredictiveInputSource {
-            base_surface: surface[..suffix_start].to_owned(),
+            base_surface: roman.base.to_owned(),
             possible_nexts,
-            dropped_suffix_count: suffix_count,
+            dropped_suffix_count: roman.count,
         }
     }
 }
@@ -1391,9 +1460,9 @@ mod tests {
             vec![DictionaryEntry {
                 word: text.into(),
                 ruby: to_katakana(text),
-                left_id: 1288,
-                right_id: 1288,
-                meaning_id: 501,
+                left_id: DESKTOP_PROPER_NOUN_ID,
+                right_id: DESKTOP_PROPER_NOUN_ID,
+                meaning_id: DESKTOP_GENERAL_MEANING_ID,
                 base_value: 0.0,
                 adjustment: 0.0,
                 metadata: DictionaryMetadata::default(),
@@ -1504,7 +1573,7 @@ mod tests {
         session.insert_str("かな", InputStyle::Direct, &tables);
         let accepted = prediction_candidate("かなもの", ComposingCount::Surface(4));
         assert!(session.accept_prediction_candidate(&accepted, &tables));
-        session.set_zenz_candidates(vec![accepted.clone()]);
+        session.candidates = vec![accepted.clone()];
         session.zenz_prediction_cache = Some(ZenzPredictionCache {
             left_context: String::new(),
             version: ZenzVersionConfig::default(),
@@ -1646,20 +1715,89 @@ mod tests {
         let mut session = ConversionSession::new();
         session.insert_str("あいう", InputStyle::Direct, &tables);
         session.move_cursor(-1);
-        session.begin_segment_request(&tables);
-        assert_eq!(session.composing().surface(), "あい");
-        assert_eq!(session.zenz_model_composing().surface(), "あいう");
-
-        session.reset();
+        session.with_segment_request(&tables, |segment| {
+            assert_eq!(segment.composing().surface(), "あい");
+            assert_eq!(segment.zenz_model_composing().surface(), "あいう");
+            segment.reset();
+            assert!(segment.composing().is_empty());
+            assert!(segment.zenz_model_composing().is_empty());
+        });
         assert!(session.composing().is_empty());
-        assert!(session.zenz_model_composing().is_empty());
 
         session.insert_str("かきく", InputStyle::Direct, &tables);
         session.move_cursor(-1);
-        session.begin_segment_request(&tables);
-        assert_eq!(session.composing().surface(), "かき");
-        assert_eq!(session.zenz_model_composing().surface(), "かきく");
-        session.end_segment_request();
+        session.with_segment_request(&tables, |segment| {
+            assert_eq!(segment.composing().surface(), "かき");
+            assert_eq!(segment.zenz_model_composing().surface(), "かきく");
+        });
         assert_eq!(session.composing().surface(), "かきく");
+    }
+
+    #[test]
+    fn scoped_segment_request_restores_composition_after_a_result() {
+        let tables = InputTableRegistry::new();
+        let mut session = ConversionSession::new();
+        session.insert_str("あいう", InputStyle::Direct, &tables);
+        session.move_cursor(-1);
+
+        let target = session.with_segment_request(&tables, |segment| segment.composing().surface());
+        assert_eq!(target, "あい");
+        assert_eq!(session.composing().surface(), "あいう");
+
+        let inner = session.with_segment_request(&tables, |segment| segment.composing().surface());
+        assert_eq!(inner, "あい");
+        assert_eq!(session.composing().surface(), "あいう");
+    }
+
+    #[test]
+    fn finalize_uses_the_explicit_draft_not_stored_candidates() {
+        let dictionary = crate::DictionaryStore::open(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("assets/dictionary/azookeyKanaKanji/Dictionary"),
+        )
+        .unwrap();
+        let converter = NormalConverter::new(&dictionary);
+        let tables = InputTableRegistry::new();
+        let mut session = ConversionSession::new();
+        session.insert_str("かな", InputStyle::Direct, &tables);
+        session.candidates = vec![test_candidate("stored", ComposingCount::Surface(2))];
+
+        let result = session
+            .finalize_zenz_request(&converter, &tables, RequestOptions::default(), Vec::new())
+            .unwrap();
+
+        assert!(
+            result
+                .main_results
+                .iter()
+                .all(|candidate| candidate.text != "stored")
+        );
+    }
+
+    #[test]
+    fn cloning_an_environment_shares_immutable_user_resources() {
+        let entry = prediction_candidate("共有", ComposingCount::Surface(1));
+        let environment = ConversionEnvironment::new().with_user_dictionary(
+            vec![entry.entries[0].clone()],
+            vec![entry.entries[0].clone()],
+        );
+        let mut first = ConversionSession::with_environment(environment.clone());
+        let second = ConversionSession::with_environment(environment);
+
+        assert!(
+            first
+                .environment()
+                .shares_resources_with(second.environment())
+        );
+        assert_eq!(first.environment().additional_dictionary().len(), 1);
+        assert_eq!(first.environment().shortcuts().len(), 1);
+
+        first.import_dynamic_user_dictionary(Vec::new(), Vec::new());
+        assert!(first.environment().additional_dictionary().is_empty());
+        assert_eq!(
+            second.environment().additional_dictionary().len(),
+            1,
+            "mutating one session must copy its environment instead of sharing it"
+        );
     }
 }

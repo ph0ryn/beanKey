@@ -2,15 +2,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use beankey_converter::{
+    DESKTOP_GENERAL_MEANING_ID as DESKTOP_GENERAL_MID,
+    DESKTOP_PROPER_NOUN_ID as DESKTOP_PROPER_NOUN_CID, DESKTOP_USER_DICTIONARY_VALUE,
     DictionaryMetadata, ForeignCompletionProvider, ForeignLanguage, NormalConverter,
-    PredictionMode, TypoCorrectionMode, ZenzInferenceError, ZenzLanguageModel, ZenzV3Config,
-    ZenzVersionConfig,
+    PredictionMode, ReferenceLanguageModel, TypoCorrectionMode, ZenzInferenceError,
+    ZenzLanguageModel, ZenzV3Config, ZenzVersionConfig, default_user_dictionary, dynamic_shortcuts,
 };
 
-use super::resources::{
-    DESKTOP_GENERAL_MID, DESKTOP_PROPER_NOUN_CID, DESKTOP_USER_DICTIONARY_VALUE, SharedResources,
-    default_user_dictionary, desktop_dynamic_shortcuts,
-};
+use super::resources::SharedResources;
 use super::session::{
     DisplayCandidate, InputMode, SessionState, SurroundingContext, suffix_edit_prediction,
 };
@@ -23,6 +22,12 @@ use crate::{
     ConversionConfig, InputStyleConfig, KeyboardLanguageConfig, LearningConfig, LearningModeConfig,
     PROTOCOL_VERSION, PredictionConfig, protocol,
 };
+
+fn as_typo_model(
+    model: Option<zenz::SharedZenzModel>,
+) -> Option<Arc<dyn ReferenceLanguageModel + Send + Sync>> {
+    model.map(|model| Arc::new(model) as Arc<dyn ReferenceLanguageModel + Send + Sync>)
+}
 
 fn envelope(request_id: u64, session_id: &str, payload: Payload) -> protocol::Envelope {
     protocol::Envelope {
@@ -56,9 +61,11 @@ fn request_active_candidates(engine: &mut Engine, session: &mut SessionState) {
         zenz_evaluator: &mut engine.zenz_evaluator,
         zenz_cancellation: &engine.zenz_cancellation,
     };
+    let mut conversion = std::mem::take(&mut session.conversion);
     context
-        .request_candidates_for_active_target(session, false, None)
+        .request_candidates_for_active_target(&mut conversion, session, false, None)
         .unwrap();
+    session.conversion = conversion;
 }
 
 fn dictionary_root() -> PathBuf {
@@ -150,7 +157,7 @@ fn backspace_typo_prediction_keeps_its_target_and_tab_does_not_commit() {
             resources.default_input_style = beankey_converter::InputStyle::Direct;
             resources.live_conversion = live_conversion;
             resources.lm_typo_enabled = enabled;
-            resources.lm_typo_ngram = resources.zenz_model.clone();
+            resources.lm_typo_ngram = as_typo_model(resources.zenz_model.clone());
             resources.lm_typo_config.beam_size = 8;
             resources.lm_typo_config.top_k = 8;
             resources.request_options.typo_correction = TypoCorrectionMode::Disabled;
@@ -287,7 +294,7 @@ fn backspace_correction_capacity_falls_back_but_other_errors_reset_and_recover()
         resources.default_input_style = beankey_converter::InputStyle::Direct;
         resources.live_conversion = false;
         resources.lm_typo_enabled = true;
-        resources.lm_typo_ngram = resources.zenz_model.clone();
+        resources.lm_typo_ngram = as_typo_model(resources.zenz_model.clone());
         resources.request_options.japanese_prediction = PredictionMode::Manual;
         let mut request_id = 0;
         let mut send = |engine: &mut Engine, payload| {
@@ -569,7 +576,7 @@ fn explicit_typo_capacity_preserves_input_clears_stale_results_and_retries() {
     .unwrap();
     let resources = resources_mut(&mut engine);
     resources.lm_typo_enabled = true;
-    resources.lm_typo_ngram = resources.zenz_model.clone();
+    resources.lm_typo_ngram = as_typo_model(resources.zenz_model.clone());
     resources.lm_typo_config.beam_size = 2;
     resources.lm_typo_config.top_k = 2;
     resources.lm_typo_config.max_steps = Some(8);
@@ -712,7 +719,7 @@ impl ForeignCompletionProvider for GreekCompleter {
 
 #[test]
 fn mirrors_the_complete_desktop_dynamic_shortcut_set() {
-    let shortcuts = desktop_dynamic_shortcuts();
+    let shortcuts = dynamic_shortcuts();
 
     assert_eq!(shortcuts.len(), 41);
     assert_eq!(
@@ -1080,7 +1087,7 @@ fn uses_the_configured_keyboard_language_for_unspecified_sessions() {
     let dictionary = dictionary_root();
     let mut engine = Engine::open(dictionary).unwrap();
     let resources = resources_mut(&mut engine);
-    resources.foreign_completion_provider = Some(Arc::new(GreekCompleter));
+    resources.set_foreign_completion_provider(Arc::new(GreekCompleter));
     resources
         .apply_conversion_options(&ConversionConfig {
             input_style: InputStyleConfig::Direct,
@@ -1514,7 +1521,7 @@ fn empty_typo_list_keeps_the_normal_state() {
     let resources = resources_mut(&mut engine);
     resources.default_input_style = beankey_converter::InputStyle::Direct;
     resources.lm_typo_enabled = true;
-    resources.lm_typo_ngram = resources.zenz_model.clone();
+    resources.lm_typo_ngram = as_typo_model(resources.zenz_model.clone());
     resources.lm_typo_config.beam_size = 2;
     resources.lm_typo_config.top_k = 2;
     resources.lm_typo_config.max_steps = Some(8);

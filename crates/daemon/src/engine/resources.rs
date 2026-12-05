@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use beankey_converter::{
-    DEFAULT_INFERENCE_LIMIT, DictionaryEntry, DictionaryError, DictionaryMetadata, DictionaryStore,
+    ConversionEnvironment, DEFAULT_INFERENCE_LIMIT, DictionaryError, DictionaryStore,
     ForeignCompletionProvider, FormatReport, HunspellCompleter, HunspellError,
     InputStyle as ConverterInputStyle, InputTable, InputTableId, InputTableRegistry,
     KeyboardLanguage, LearningError, LearningMemory, LearningMode, LmTypoConfig, NGramError,
-    NGramLanguageModel, PredictionMode, RequestOptions, TextReplacer, TextReplacerError,
-    TypoCorrectionMode, ZenzLanguageModel, ZenzV3Config, ZenzVersionConfig, to_katakana,
+    NGramLanguageModel, PredictionMode, ReferenceLanguageModel, RequestOptions, TextReplacer,
+    TextReplacerError, TypoCorrectionMode, ZenzLanguageModel, ZenzV3Config, ZenzVersionConfig,
+    default_user_dictionary, dynamic_shortcuts, to_katakana, user_dictionary_entry,
 };
 use beankey_llama::LlamaError;
 use serde::Deserialize;
@@ -21,10 +22,6 @@ use crate::config::{
 };
 use crate::zenz;
 use crate::{LlamaModel, TypoNGramConfig};
-
-pub(super) const DESKTOP_PROPER_NOUN_CID: u16 = 1288;
-pub(super) const DESKTOP_GENERAL_MID: u16 = 501;
-pub(super) const DESKTOP_USER_DICTIONARY_VALUE: f32 = -5.0;
 
 /// Conversion behavior that only depends on the daemon configuration.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -47,15 +44,12 @@ pub(super) struct SharedResources {
     pub(super) zenz_personalization: Option<Arc<zenz::ZenzPersonalizationModels>>,
     pub(super) lm_typo_enabled: bool,
     pub(super) lm_typo_config: LmTypoConfig,
-    pub(super) lm_typo_ngram: Option<zenz::SharedZenzModel>,
-    pub(super) foreign_completion_provider: Option<Arc<dyn ForeignCompletionProvider>>,
+    pub(super) lm_typo_ngram: Option<Arc<dyn ReferenceLanguageModel + Send + Sync>>,
+    pub(super) conversion_environment: ConversionEnvironment,
     pub(super) learning_memory: Option<LearningMemory>,
     pub(super) learning_available: bool,
     pub(super) learning_writable: bool,
     pub(super) text_replacer: Option<Arc<TextReplacer>>,
-    pub(super) user_dictionary: Arc<Vec<DictionaryEntry>>,
-    pub(super) user_dictionary_directory: Option<PathBuf>,
-    pub(super) desktop_shortcuts: Vec<DictionaryEntry>,
     pub(super) request_options: RequestOptions,
     pub(super) live_conversion: bool,
     pub(super) default_input_style: ConverterInputStyle,
@@ -207,14 +201,12 @@ impl SharedResources {
             lm_typo_enabled: false,
             lm_typo_config: LmTypoConfig::default(),
             lm_typo_ngram: None,
-            foreign_completion_provider: None,
+            conversion_environment: ConversionEnvironment::new()
+                .with_user_dictionary(default_user_dictionary(), dynamic_shortcuts()),
             learning_memory: None,
             learning_available: false,
             learning_writable: false,
             text_replacer: None,
-            user_dictionary: Arc::new(default_user_dictionary()),
-            user_dictionary_directory: None,
-            desktop_shortcuts: desktop_dynamic_shortcuts(),
             request_options: default_request_options(),
             live_conversion: false,
             default_input_style: ConverterInputStyle::RomanToKana,
@@ -248,11 +240,19 @@ impl SharedResources {
         english_dictionary: impl AsRef<Path>,
         greek_dictionary: impl AsRef<Path>,
     ) -> Result<(), HunspellError> {
-        self.foreign_completion_provider = Some(Arc::new(HunspellCompleter::open(
+        self.set_foreign_completion_provider(Arc::new(HunspellCompleter::open(
             english_dictionary,
             greek_dictionary,
         )?));
         Ok(())
+    }
+
+    pub(super) fn set_foreign_completion_provider(
+        &mut self,
+        provider: Arc<dyn ForeignCompletionProvider>,
+    ) {
+        self.conversion_environment = std::mem::take(&mut self.conversion_environment)
+            .with_foreign_completion_provider(provider);
     }
 
     pub(super) fn load_learning(
@@ -296,16 +296,17 @@ impl SharedResources {
                 })?;
             let items: Vec<UserDictionaryItem> =
                 serde_json::from_str(&source).map_err(ConversionResourceError::UserDictionary)?;
-            Arc::make_mut(&mut self.user_dictionary).extend(
-                items.into_iter().map(|item| {
-                    desktop_user_dictionary_entry(item.word, to_katakana(&item.reading))
-                }),
-            );
+            let entries = items
+                .into_iter()
+                .map(|item| user_dictionary_entry(item.word, to_katakana(&item.reading)))
+                .collect();
+            self.conversion_environment = std::mem::take(&mut self.conversion_environment)
+                .with_additional_user_dictionary(entries);
         }
         if let Some(path) = &conversion.user_dictionary_directory {
-            beankey_converter::UserDictionary::open(path.clone())
+            self.conversion_environment = std::mem::take(&mut self.conversion_environment)
+                .with_user_dictionary_directory(path.clone())
                 .map_err(ConversionResourceError::Dictionary)?;
-            self.user_dictionary_directory = Some(path.clone());
         }
         for (name, path) in &conversion.custom_input_tables {
             let source =
@@ -432,7 +433,7 @@ impl SharedResources {
             let ngram = config.ngram.as_ref().unwrap_or(&bundled);
             let model =
                 NGramLanguageModel::open(&ngram.prefix, &ngram.tokenizer, ngram.n, ngram.discount)?;
-            Some(zenz::SharedZenzModel::new(Box::new(model)))
+            Some(Arc::new(model))
         } else {
             None
         };
@@ -452,83 +453,6 @@ fn default_request_options() -> RequestOptions {
     RequestOptions {
         version_string: Some(format!("beanKey {}", env!("CARGO_PKG_VERSION"))),
         ..RequestOptions::default()
-    }
-}
-
-pub(super) fn desktop_dynamic_shortcuts() -> Vec<DictionaryEntry> {
-    const DATE_FORMATS: [(&str, f32, &str); 7] = [
-        ("M/d", -18.0, "western"),
-        ("yyyy/MM/dd", -18.1, "western"),
-        ("yyyy-MM-dd", -18.2, "western"),
-        ("M月d日（E）", -18.3, "western"),
-        ("yyyy年M月d日", -18.4, "western"),
-        ("Gyyyy年M月d日", -18.5, "japanese"),
-        ("E曜日", -18.6, "western"),
-    ];
-    const RELATIVE_DATES: [(&str, i64, i64); 5] = [
-        ("オトトイ", -2, 86_400),
-        ("キノウ", -1, 86_400),
-        ("キョウ", 0, 1),
-        ("アシタ", 1, 86_400),
-        ("アサッテ", 2, 86_400),
-    ];
-
-    let mut shortcuts = Vec::with_capacity(41);
-    for (format, value, calendar) in DATE_FORMATS {
-        shortcuts.extend(RELATIVE_DATES.map(|(ruby, delta, delta_unit)| {
-            date_shortcut(format, calendar, ruby, delta, delta_unit, value)
-        }));
-    }
-    shortcuts.extend([
-        date_shortcut("MM月", "western", "コンゲツ", 0, 1, -18.0),
-        date_shortcut("yyyy年", "western", "コトシ", 0, 1, -18.0),
-        date_shortcut("Gyyyy年", "japanese", "コトシ", 0, 1, -18.1),
-        date_shortcut("HH:mm", "western", "イマ", 0, 1, -18.0),
-        date_shortcut("HH時mm分", "western", "イマ", 0, 1, -18.1),
-        date_shortcut("aK時mm分", "western", "イマ", 0, 1, -18.2),
-    ]);
-    shortcuts
-}
-
-fn date_shortcut(
-    format: &str,
-    calendar: &str,
-    ruby: &str,
-    delta: i64,
-    delta_unit: i64,
-    value: f32,
-) -> DictionaryEntry {
-    DictionaryEntry {
-        word: format!(
-            r#"<date format="{format}" type="{calendar}" language="ja_JP" delta="{delta}" deltaunit="{delta_unit}">"#
-        ),
-        ruby: ruby.to_owned(),
-        left_id: DESKTOP_PROPER_NOUN_CID,
-        right_id: DESKTOP_PROPER_NOUN_CID,
-        meaning_id: DESKTOP_GENERAL_MID,
-        base_value: value,
-        adjustment: 0.0,
-        metadata: DictionaryMetadata::default(),
-    }
-}
-
-pub(super) fn default_user_dictionary() -> Vec<DictionaryEntry> {
-    [("azooKey", "アズーキー"), ("beanKey", "ビーンキー")]
-        .into_iter()
-        .map(|(word, ruby)| desktop_user_dictionary_entry(word.into(), ruby.into()))
-        .collect()
-}
-
-fn desktop_user_dictionary_entry(word: String, ruby: String) -> DictionaryEntry {
-    DictionaryEntry {
-        word,
-        ruby,
-        left_id: DESKTOP_PROPER_NOUN_CID,
-        right_id: DESKTOP_PROPER_NOUN_CID,
-        meaning_id: DESKTOP_GENERAL_MID,
-        base_value: DESKTOP_USER_DICTIONARY_VALUE,
-        adjustment: 0.0,
-        metadata: DictionaryMetadata::USER_DICTIONARY,
     }
 }
 

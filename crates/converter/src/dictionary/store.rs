@@ -22,7 +22,6 @@ pub enum DictionaryError {
     Io { path: PathBuf, source: io::Error },
     Binary(DictionaryBinaryError),
     Louds(LoudsError),
-    Learning(crate::LearningError),
     Poisoned(&'static str),
 }
 
@@ -34,7 +33,6 @@ impl fmt::Display for DictionaryError {
             }
             Self::Binary(error) => error.fmt(formatter),
             Self::Louds(error) => error.fmt(formatter),
-            Self::Learning(error) => error.fmt(formatter),
             Self::Poisoned(name) => write!(formatter, "dictionary {name} cache is poisoned"),
         }
     }
@@ -46,7 +44,6 @@ impl Error for DictionaryError {
             Self::Io { source, .. } => Some(source),
             Self::Binary(error) => Some(error),
             Self::Louds(error) => Some(error),
-            Self::Learning(error) => Some(error),
             Self::Poisoned(_) => None,
         }
     }
@@ -61,12 +58,6 @@ impl From<DictionaryBinaryError> for DictionaryError {
 impl From<LoudsError> for DictionaryError {
     fn from(value: LoudsError) -> Self {
         Self::Louds(value)
-    }
-}
-
-impl From<crate::LearningError> for DictionaryError {
-    fn from(value: crate::LearningError) -> Self {
-        Self::Learning(value)
     }
 }
 
@@ -94,6 +85,7 @@ pub struct DictionaryStore {
     meaning_matrix: MeaningMatrix,
     louds: Mutex<HashMap<String, Option<Arc<Louds>>>>,
     shards: Mutex<HashMap<String, Arc<Vec<u8>>>>,
+    prediction_entries: Mutex<HashMap<u16, Arc<Vec<DictionaryEntry>>>>,
     connection_lines: Mutex<HashMap<usize, Option<Arc<Vec<f32>>>>>,
 }
 
@@ -110,6 +102,7 @@ impl DictionaryStore {
             meaning_matrix,
             louds: Mutex::new(HashMap::new()),
             shards: Mutex::new(HashMap::new()),
+            prediction_entries: Mutex::new(HashMap::new()),
             connection_lines: Mutex::new(HashMap::new()),
         })
     }
@@ -216,13 +209,26 @@ impl DictionaryStore {
         &self,
         right_id: u16,
     ) -> Result<Vec<DictionaryEntry>, DictionaryError> {
+        if let Some(entries) = self
+            .lock(&self.prediction_entries, "prediction")?
+            .get(&right_id)
+        {
+            return Ok(entries.as_ref().clone());
+        }
+
         let path = self.root.join(format!("p/pc_{right_id}.csv"));
-        let content = match fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        let entries = match fs::read_to_string(&path) {
+            Ok(content) => content
+                .lines()
+                .map(parse_prediction_entry)
+                .collect::<Vec<_>>(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(source) => return Err(DictionaryError::Io { path, source }),
         };
-        Ok(content.lines().map(parse_prediction_entry).collect())
+        let entries = Arc::new(entries);
+        self.lock(&self.prediction_entries, "prediction")?
+            .insert(right_id, Arc::clone(&entries));
+        Ok(entries.as_ref().clone())
     }
 
     fn lookup_key<'a>(&self, ruby: &'a str) -> Option<(&'a str, Vec<u8>)> {
@@ -342,5 +348,40 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, DictionaryError> {
             path: path.to_owned(),
             source,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/dictionary/azookeyKanaKanji/Dictionary")
+    }
+
+    #[test]
+    fn zero_hint_entries_are_cached_after_the_first_read() {
+        let temporary = tempfile::TempDir::new().unwrap();
+        let root = temporary.path();
+        fs::create_dir(root.join("louds")).unwrap();
+        fs::create_dir(root.join("p")).unwrap();
+        for name in ["louds/charID.chid", "mm.binary"] {
+            fs::copy(fixture_root().join(name), root.join(name)).unwrap();
+        }
+        let source = root.join("p/pc_1288.csv");
+        fs::write(&source, "カナ,かな,1288,1288,501,-1.0\n").unwrap();
+
+        let store = DictionaryStore::open(root).unwrap();
+        let first = store.zero_hint_entries(1288).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].word, "かな");
+
+        fs::remove_file(&source).unwrap();
+        let second = store.zero_hint_entries(1288).unwrap();
+        assert_eq!(first, second);
+
+        assert!(store.zero_hint_entries(501).unwrap().is_empty());
+        assert!(store.zero_hint_entries(501).unwrap().is_empty());
     }
 }

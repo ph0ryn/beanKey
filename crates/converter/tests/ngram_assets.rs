@@ -268,3 +268,26 @@ fn exposes_ngram_probabilities_through_the_typo_language_model_boundary() {
         Some(20)
     );
 }
+
+#[test]
+fn read_only_ngram_model_is_shared_across_threads_without_a_mutex() {
+    use beankey_converter::ReferenceLanguageModel;
+
+    let model =
+        Arc::new(NGramLanguageModel::open(fixture_prefix(), tokenizer_path(), 2, 0.75).unwrap());
+    let expected = ReferenceLanguageModel::next_logits(model.as_ref(), &[10]).unwrap();
+
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let model = Arc::clone(&model);
+            let expected = &expected;
+            scope.spawn(move || {
+                for _ in 0..8 {
+                    let logits =
+                        ReferenceLanguageModel::next_logits(model.as_ref(), &[10]).unwrap();
+                    assert_eq!(logits, *expected);
+                }
+            });
+        }
+    });
+}

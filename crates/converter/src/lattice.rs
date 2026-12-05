@@ -5,7 +5,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::kana::{to_hiragana, to_katakana};
 use crate::{
-    ComposingCount, ComposingText, DictionaryEntry, DictionaryError, DictionaryMetadata,
+    ComposingCount, ComposingText, ConversionError, DictionaryEntry, DictionaryMetadata,
     DictionaryStore, InputTableRegistry, PrefixConstraint,
 };
 
@@ -351,7 +351,7 @@ impl<'a> NormalConverter<'a> {
         composing: &ComposingText,
         tables: &InputTableRegistry,
         n_best: usize,
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         self.convert_with_context(composing, tables, n_best, ConversionContext::default())
     }
 
@@ -361,7 +361,7 @@ impl<'a> NormalConverter<'a> {
         tables: &InputTableRegistry,
         n_best: usize,
         context: ConversionContext,
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         self.convert_with_entries(composing, tables, n_best, context, &[])
     }
 
@@ -371,7 +371,7 @@ impl<'a> NormalConverter<'a> {
         tables: &InputTableRegistry,
         n_best: usize,
         context: ConversionContext,
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         self.convert_with_entries_and_typo(composing, tables, n_best, context, &[], true)
     }
 
@@ -382,7 +382,7 @@ impl<'a> NormalConverter<'a> {
         n_best: usize,
         context: ConversionContext,
         constraint: &PrefixConstraint,
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         self.convert_with_entries_typo_and_constraint(
             composing,
             tables,
@@ -403,7 +403,7 @@ impl<'a> NormalConverter<'a> {
         n_best: usize,
         context: ConversionContext,
         additional_entries: &[DictionaryEntry],
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         self.convert_with_entries_and_typo(
             composing,
             tables,
@@ -422,7 +422,7 @@ impl<'a> NormalConverter<'a> {
         context: ConversionContext,
         additional_entries: &[DictionaryEntry],
         need_typo_correction: bool,
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         self.convert_with_entries_typo_and_constraint(
             composing,
             tables,
@@ -444,7 +444,7 @@ impl<'a> NormalConverter<'a> {
         context: ConversionContext,
         additional_entries: &[DictionaryEntry],
         constraint: &PrefixConstraint,
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         self.convert_with_entries_typo_and_constraint(
             composing,
             tables,
@@ -465,7 +465,7 @@ impl<'a> NormalConverter<'a> {
         n_best: usize,
         context: ConversionContext,
         modifiers: ConversionModifiers<'_>,
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         if n_best == 0 || composing.is_empty() {
             return Ok(Vec::new());
         }
@@ -740,7 +740,7 @@ impl<'a> NormalConverter<'a> {
         tables: &InputTableRegistry,
         n_best: usize,
         context: ConversionContext,
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         self.predict_with_entries(composing, tables, n_best, context, &[])
     }
 
@@ -751,7 +751,7 @@ impl<'a> NormalConverter<'a> {
         n_best: usize,
         context: ConversionContext,
         additional_entries: &[DictionaryEntry],
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         if n_best == 0 || composing.is_empty() {
             return Ok(Vec::new());
         }
@@ -779,41 +779,30 @@ impl<'a> NormalConverter<'a> {
         n_best: usize,
         context: ConversionContext,
         additional_entries: &[DictionaryEntry],
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         let input_style = composing
             .input()
             .last()
             .map(|element| &element.input_style)
             .unwrap_or(&crate::InputStyle::Direct);
         let surface = composing.surface();
-        let prefixes = if matches!(input_style, crate::InputStyle::Direct) {
-            vec![to_katakana(&surface)]
-        } else {
-            let roman_count = surface
-                .chars()
-                .rev()
-                .take_while(|character| character.is_ascii_alphabetic())
-                .count();
-            if roman_count == 0 {
-                vec![to_katakana(&surface)]
-            } else {
-                let split = surface.len() - roman_count;
-                let base = surface[..split].to_owned();
-                if base.is_empty() {
+        let prefixes = match crate::input::trailing_roman_suffix(&surface) {
+            Some(roman) if !matches!(input_style, crate::InputStyle::Direct) => {
+                if roman.base.is_empty() {
                     return Ok(Vec::new());
                 }
-                let roman = &surface[split..];
                 tables
                     .resolve(input_style)
                     .map(|table| {
                         table
-                            .possible_nexts(roman)
+                            .possible_nexts(roman.suffix)
                             .into_iter()
-                            .map(|suffix| format!("{}{suffix}", to_katakana(&base)))
+                            .map(|suffix| format!("{}{suffix}", to_katakana(roman.base)))
                             .collect()
                     })
                     .unwrap_or_default()
             }
+            _ => vec![to_katakana(&surface)],
         };
         self.predict_for_ruby_prefixes(
             &prefixes,
@@ -832,7 +821,7 @@ impl<'a> NormalConverter<'a> {
         n_best: usize,
         context: ConversionContext,
         additional_entries: &[DictionaryEntry],
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         if candidate.entries.is_empty() {
             return Ok(Vec::new());
         }
@@ -898,7 +887,7 @@ impl<'a> NormalConverter<'a> {
         n_best: usize,
         context: ConversionContext,
         additional_entries: &[DictionaryEntry],
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         let (prefix_value, prefix_right, prefix_meaning) =
             self.score_entries(prefix_entries, context)?;
         let prefix_text = prefix_entries
@@ -975,7 +964,7 @@ impl<'a> NormalConverter<'a> {
         &self,
         entries: &[DictionaryEntry],
         context: ConversionContext,
-    ) -> Result<(f32, u16, u16), DictionaryError> {
+    ) -> Result<(f32, u16, u16), ConversionError> {
         if entries.is_empty() {
             return Ok((0.0, context.right_id, context.meaning_id));
         }
@@ -1024,7 +1013,7 @@ impl<'a> NormalConverter<'a> {
     pub fn word_candidates(
         &self,
         composing: &ComposingText,
-    ) -> Result<Vec<Candidate>, DictionaryError> {
+    ) -> Result<Vec<Candidate>, ConversionError> {
         if composing.is_empty() {
             return Ok(Vec::new());
         }

@@ -1,9 +1,10 @@
 use crate::kana::to_katakana;
+use crate::shortcut::{
+    DESKTOP_GENERAL_MEANING_ID as GENERAL_MEANING_ID, DESKTOP_PROPER_NOUN_ID as PROPER_NOUN_ID,
+};
 use crate::{Candidate, ComposingCount, ComposingText, DictionaryEntry, DictionaryMetadata};
 
 const GENERAL_NOUN_ID: u16 = 1285;
-const PROPER_NOUN_ID: u16 = 1288;
-const GENERAL_MEANING_ID: u16 = 501;
 const YEAR_MEANING_ID: u16 = 237;
 
 const EMAIL_DOMAINS: &[&str] = &[

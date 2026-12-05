@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use rsmarisa::{Agent, Trie};
 use tokenizers::Tokenizer;
 
-use crate::{TokenProbabilityModel, ZenzInferenceError, ZenzLanguageModel};
+use crate::{ReferenceLanguageModel, TokenProbabilityModel, ZenzInferenceError, ZenzLanguageModel};
 
 const VOCABULARY_SIZE: usize = 6_000;
 const START_TOKEN: i32 = 2;
@@ -259,7 +259,7 @@ impl NGramLanguageModel {
     }
 }
 
-impl ZenzLanguageModel for NGramLanguageModel {
+impl ReferenceLanguageModel for NGramLanguageModel {
     fn vocabulary_size(&self) -> usize {
         self.tokenizer.vocabulary_size()
     }
@@ -268,20 +268,20 @@ impl ZenzLanguageModel for NGramLanguageModel {
         END_TOKEN
     }
 
-    fn tokenize(&mut self, text: &str, _add_special: bool) -> Result<Vec<i32>, ZenzInferenceError> {
+    fn tokenize(&self, text: &str, _add_special: bool) -> Result<Vec<i32>, ZenzInferenceError> {
         self.tokenizer
             .encode(text)
             .map_err(|error| ZenzInferenceError::Message(error.to_string()))
     }
 
-    fn token_to_piece(&mut self, token: i32) -> Result<Vec<u8>, ZenzInferenceError> {
+    fn token_to_piece(&self, token: i32) -> Result<Vec<u8>, ZenzInferenceError> {
         self.tokenizer
             .decode(&[token])
             .map(String::into_bytes)
             .map_err(|error| ZenzInferenceError::Message(error.to_string()))
     }
 
-    fn next_logits(&mut self, tokens: &[i32]) -> Result<Vec<f32>, ZenzInferenceError> {
+    fn next_logits(&self, tokens: &[i32]) -> Result<Vec<f32>, ZenzInferenceError> {
         let probabilities = self
             .model
             .probabilities(tokens)
@@ -301,6 +301,29 @@ impl ZenzLanguageModel for NGramLanguageModel {
             *value -= normalization;
         }
         Ok(logits)
+    }
+}
+
+/// Kept for callers that already own a decoder instance.
+impl ZenzLanguageModel for NGramLanguageModel {
+    fn vocabulary_size(&self) -> usize {
+        ReferenceLanguageModel::vocabulary_size(self)
+    }
+
+    fn eos_token(&self) -> i32 {
+        ReferenceLanguageModel::eos_token(self)
+    }
+
+    fn tokenize(&mut self, text: &str, add_special: bool) -> Result<Vec<i32>, ZenzInferenceError> {
+        ReferenceLanguageModel::tokenize(self, text, add_special)
+    }
+
+    fn token_to_piece(&mut self, token: i32) -> Result<Vec<u8>, ZenzInferenceError> {
+        ReferenceLanguageModel::token_to_piece(self, token)
+    }
+
+    fn next_logits(&mut self, tokens: &[i32]) -> Result<Vec<f32>, ZenzInferenceError> {
+        ReferenceLanguageModel::next_logits(self, tokens)
     }
 }
 
@@ -411,10 +434,10 @@ fn decode_value(value: &[u8]) -> Result<u32, NGramError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::zenz::{CandidateEvaluation, ZenzEvaluationRequest, evaluate_candidate};
     use crate::{
-        Candidate, CandidateEvaluation, ComposingCount, DictionaryEntry, DictionaryMetadata,
-        PrefixConstraint, ZenzEvaluationRequest, ZenzPersonalization, ZenzVersionConfig,
-        evaluate_candidate,
+        Candidate, ComposingCount, DictionaryEntry, DictionaryMetadata, PrefixConstraint,
+        ZenzPersonalization, ZenzVersionConfig,
     };
 
     struct PersonalizationTestModel;

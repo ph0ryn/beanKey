@@ -113,14 +113,6 @@ jobs:
         with:
           path: dist
           merge-multiple: true
-      - name: Generate checksums
-        working-directory: dist
-        run: |
-          sha256sum \
-            beankey-linux-x86_64.tar.gz \
-            beankey-linux-aarch64.tar.gz \
-            beankey-macos-aarch64.tar.gz \
-            > SHA256SUMS
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3.0.3
         with:
@@ -130,4 +122,3 @@ jobs:
             dist/beankey-linux-x86_64.tar.gz
             dist/beankey-linux-aarch64.tar.gz
             dist/beankey-macos-aarch64.tar.gz
-            dist/SHA256SUMS

@@ -90,10 +90,12 @@ impl DaemonRuntime {
         config: &DaemonConfig,
         assets_directory: impl AsRef<Path>,
         learning_directory: impl AsRef<Path>,
+        models_directory: impl AsRef<Path>,
     ) -> Result<Self, EngineOpenError> {
         let assets = assets_directory.as_ref();
-        let mut resources =
-            SharedResources::open_with_llama(assets.join("dictionary"), assets.join("model.gguf"))?;
+        let models_directory = models_directory.as_ref();
+        let mut resources = SharedResources::open(assets.join("dictionary"))?;
+        resources.load_zenz_model(models_directory.join("zenzai/model.gguf"))?;
         resources.load_hunspell(
             assets.join("hunspell-english/en_US"),
             assets.join("hunspell-greek/el_GR"),
@@ -104,7 +106,7 @@ impl DaemonRuntime {
         resources.apply_conversion_options(&config.conversion)?;
         resources.apply_zenz_options(&config.zenz);
         resources.load_zenz_personalization(&config.zenz)?;
-        resources.load_lm_typo(&config.lm_typo, assets)?;
+        resources.load_lm_typo(&config.lm_typo, assets, models_directory)?;
         Ok(Self::from_resources(resources))
     }
 
@@ -228,11 +230,15 @@ impl Engine {
         config: &DaemonConfig,
         assets_directory: impl AsRef<Path>,
         learning_directory: impl AsRef<Path>,
+        models_directory: impl AsRef<Path>,
     ) -> Result<Self, EngineOpenError> {
-        Ok(
-            DaemonRuntime::open_with_config(config, assets_directory, learning_directory)?
-                .for_connection(),
-        )
+        Ok(DaemonRuntime::open_with_config(
+            config,
+            assets_directory,
+            learning_directory,
+            models_directory,
+        )?
+        .for_connection())
     }
 
     pub fn open_with_hunspell(

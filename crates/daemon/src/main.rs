@@ -35,7 +35,12 @@ fn serve(arguments: DaemonArguments) -> Result<(), Box<dyn Error>> {
         .parent()
         .ok_or("daemon executable has no parent directory")?
         .join("../share/beankey");
-    let runtime = DaemonRuntime::open_with_config(&config, assets, arguments.learning_directory)?;
+    let runtime = DaemonRuntime::open_with_config(
+        &config,
+        assets,
+        arguments.learning_directory,
+        arguments.models_directory,
+    )?;
     reservation.bind(runtime)?.run()?;
     Ok(())
 }
@@ -45,6 +50,7 @@ struct DaemonArguments {
     config_path: PathBuf,
     runtime_root: PathBuf,
     learning_directory: PathBuf,
+    models_directory: PathBuf,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -53,7 +59,7 @@ enum Invocation {
     Serve(DaemonArguments),
 }
 
-const USAGE: &str = "usage: beankey-daemon --config PATH --runtime-root PATH --learning-directory PATH\n       beankey-daemon --check-config PATH";
+const USAGE: &str = "usage: beankey-daemon --config PATH --runtime-root PATH --learning-directory PATH --models-directory PATH\n       beankey-daemon --check-config PATH";
 
 fn parse_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<Invocation, String> {
     let mut arguments = arguments.into_iter();
@@ -70,6 +76,8 @@ fn parse_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<Invo
             let runtime_root = required_absolute_directory(&mut arguments, "--runtime-root")?;
             let learning_directory =
                 required_absolute_directory(&mut arguments, "--learning-directory")?;
+            let models_directory =
+                required_absolute_directory(&mut arguments, "--models-directory")?;
             if arguments.next().is_some() {
                 return Err(format!("unexpected daemon arguments; {USAGE}"));
             }
@@ -77,6 +85,7 @@ fn parse_arguments(arguments: impl IntoIterator<Item = OsString>) -> Result<Invo
                 config_path: config_path.into(),
                 runtime_root,
                 learning_directory,
+                models_directory,
             }))
         }
         _ => Err(USAGE.to_owned()),
@@ -128,7 +137,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_explicit_runtime_and_learning_paths() {
+    fn parses_explicit_runtime_learning_and_models_paths() {
         let arguments = serve_arguments(&[
             "--config",
             "/configuration/config.toml",
@@ -136,6 +145,8 @@ mod tests {
             "/runtime",
             "--learning-directory",
             "/Users/test/Library/Application Support/beanKey/learning",
+            "--models-directory",
+            "/Users/test/Library/Application Support/beanKey/models",
         ]);
 
         assert_eq!(
@@ -146,6 +157,10 @@ mod tests {
         assert_eq!(
             arguments.learning_directory,
             Path::new("/Users/test/Library/Application Support/beanKey/learning")
+        );
+        assert_eq!(
+            arguments.models_directory,
+            Path::new("/Users/test/Library/Application Support/beanKey/models")
         );
     }
 
@@ -170,6 +185,8 @@ mod tests {
                     "relative",
                     "--learning-directory",
                     "/state/learning",
+                    "--models-directory",
+                    "/state/models",
                 ]
                 .map(OsString::from),
             )
@@ -184,7 +201,39 @@ mod tests {
                     "/runtime",
                     "--learning-directory",
                     "/state/learning",
+                    "--models-directory",
+                    "/state/models",
                     "unexpected",
+                ]
+                .map(OsString::from),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_arguments(
+                [
+                    "--config",
+                    "/configuration/config.toml",
+                    "--runtime-root",
+                    "/runtime",
+                    "--learning-directory",
+                    "/state/learning",
+                ]
+                .map(OsString::from),
+            )
+            .is_err()
+        );
+        assert!(
+            parse_arguments(
+                [
+                    "--config",
+                    "/configuration/config.toml",
+                    "--runtime-root",
+                    "/runtime",
+                    "--learning-directory",
+                    "/state/learning",
+                    "--models-directory",
+                    "relative",
                 ]
                 .map(OsString::from),
             )

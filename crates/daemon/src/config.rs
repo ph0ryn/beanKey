@@ -190,7 +190,6 @@ pub struct PersonalizationConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct LmTypoCorrectionConfig {
     pub enabled: bool,
-    pub ngram: Option<TypoNGramConfig>,
     pub beam_size: usize,
     pub top_k: usize,
     pub n_best: usize,
@@ -204,7 +203,6 @@ impl Default for LmTypoCorrectionConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            ngram: None,
             beam_size: 16,
             top_k: 32,
             n_best: 3,
@@ -214,15 +212,6 @@ impl Default for LmTypoCorrectionConfig {
             transposition_cost: 2.0,
         }
     }
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct TypoNGramConfig {
-    pub prefix: PathBuf,
-    pub tokenizer: PathBuf,
-    pub n: usize,
-    pub discount: f64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -407,20 +396,6 @@ impl DaemonConfig {
                 });
             }
         }
-        if let Some(ngram) = &typo.ngram {
-            if ngram.n < 2 {
-                return Err(DaemonConfigError::InvalidValue {
-                    field: "lm_typo.ngram.n",
-                    reason: "must be at least 2",
-                });
-            }
-            if !ngram.discount.is_finite() || !(0.0..1.0).contains(&ngram.discount) {
-                return Err(DaemonConfigError::InvalidValue {
-                    field: "lm_typo.ngram.discount",
-                    reason: "must be finite and in [0.0, 1.0)",
-                });
-            }
-        }
         Ok(())
     }
 }
@@ -545,11 +520,18 @@ flash_attention = true
     }
 
     #[test]
-    fn enabled_ngram_typo_correction_uses_bundled_assets_by_default() {
-        let source = CONFIG.replace("enabled = false", "enabled = true");
-        let config = DaemonConfig::parse(&source).unwrap();
-        assert!(config.lm_typo.enabled);
-        assert!(config.lm_typo.ngram.is_none());
+    fn rejects_the_obsolete_lm_typo_ngram_section() {
+        let source = format!(
+            "{CONFIG}\n[lm_typo.ngram]\nprefix = \"/model/lm_\"\ntokenizer = \"/model/tokenizer.json\"\nn = 5\ndiscount = 0.75\n"
+        );
+        let error = DaemonConfig::parse(&source).unwrap_err();
+        let DaemonConfigError::Parse(error) = error else {
+            panic!("the obsolete ngram section must be rejected as an unknown field: {error}");
+        };
+        assert!(
+            error.to_string().contains("unknown field `ngram`"),
+            "unexpected config error: {error}"
+        );
     }
 
     #[test]

@@ -71,30 +71,18 @@ fn typo_correction_does_not_offer_a_zenz_backend() {
 }
 
 #[test]
-fn bundled_ngram_correction_does_not_require_user_asset_paths() {
-    let config = DaemonConfig::parse("[lm_typo]\nenabled = true\n").unwrap();
-    assert!(config.lm_typo.enabled);
-    assert!(config.lm_typo.ngram.is_none());
-}
-
-#[test]
-fn accepts_ngram_correction_without_a_backend_selector() {
-    let config = DaemonConfig::parse(
+fn rejects_the_obsolete_lm_typo_ngram_section() {
+    let error = DaemonConfig::parse(
         "[lm_typo]\nenabled = true\n[lm_typo.ngram]\n\
          prefix = '/model/lm_'\ntokenizer = '/model/tokenizer.json'\nn = 5\ndiscount = 0.75\n",
     )
-    .unwrap();
-    assert!(config.lm_typo.enabled);
-    let ngram = config.lm_typo.ngram.unwrap();
-    assert_eq!(ngram.n, 5);
-    assert_eq!(ngram.discount, 0.75);
+    .unwrap_err();
+    let DaemonConfigError::Parse(error) = error else {
+        panic!("the obsolete ngram section must be rejected as an unknown field: {error}");
+    };
     assert!(
-        DaemonConfig::parse(
-            "[lm_typo]\nenabled = true\n[lm_typo.ngram]\n\
-         prefix = '/model/lm_'\nn = 5\ndiscount = 0.75\n"
-        )
-        .is_err(),
-        "an external ngram must declare its tokenizer"
+        error.to_string().contains("unknown field `ngram`"),
+        "unexpected config error: {error}"
     );
 }
 
@@ -176,35 +164,4 @@ fn validates_lm_typo_parameters_even_when_disabled() {
         )
         .is_ok()
     );
-}
-
-#[test]
-fn rejects_invalid_ngram_parameters_even_when_disabled() {
-    for (n, discount) in [("2", "0.0"), ("5", "0.75"), ("2", "0.999")] {
-        let source = format!(
-            "[lm_typo.ngram]\nprefix = '/model/lm_'\ntokenizer = '/model/tokenizer.json'\nn = {n}\ndiscount = {discount}\n"
-        );
-        assert!(
-            DaemonConfig::parse(&source).is_ok(),
-            "valid ngram parameters were rejected: {source}"
-        );
-    }
-    for (n, discount) in [
-        ("1", "0.5"),
-        ("5", "1.0"),
-        ("5", "-0.1"),
-        ("5", "nan"),
-        ("5", "inf"),
-    ] {
-        let source = format!(
-            "[lm_typo.ngram]\nprefix = '/model/lm_'\ntokenizer = '/model/tokenizer.json'\nn = {n}\ndiscount = {discount}\n"
-        );
-        assert!(
-            matches!(
-                DaemonConfig::parse(&source),
-                Err(DaemonConfigError::InvalidValue { .. })
-            ),
-            "invalid ngram parameters were accepted: {source}"
-        );
-    }
 }

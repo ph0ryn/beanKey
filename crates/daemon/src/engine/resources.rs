@@ -16,12 +16,23 @@ use beankey_converter::{
 use beankey_llama::LlamaError;
 use serde::Deserialize;
 
+use crate::LlamaModel;
 use crate::config::{
     ConversionConfig, InputStyleConfig, KeyboardLanguageConfig, LearningConfig, LearningModeConfig,
     PredictionConfig, PunctuationStyleConfig, TypoCorrectionConfig,
 };
 use crate::zenz;
-use crate::{LlamaModel, TypoNGramConfig};
+
+/// Fixed file names of the downloaded input typo-correction n-gram model.
+const LM_TYPO_MODEL_FILES: [&str; 5] = [
+    "lm_c_abc.marisa",
+    "lm_c_bc.marisa",
+    "lm_r_xbx.marisa",
+    "lm_u_abx.marisa",
+    "lm_u_xbc.marisa",
+];
+const LM_TYPO_MODEL_N: usize = 5;
+const LM_TYPO_MODEL_DISCOUNT: f64 = 0.75;
 
 /// Conversion behavior that only depends on the daemon configuration.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -66,6 +77,13 @@ pub enum EngineOpenError {
     TextReplacer(TextReplacerError),
     ConversionResource(ConversionResourceError),
     NGram(NGramError),
+    ModelAccess {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    IncompleteLmTypoAssets {
+        directory: PathBuf,
+    },
 }
 
 impl fmt::Display for EngineOpenError {
@@ -78,6 +96,14 @@ impl fmt::Display for EngineOpenError {
             Self::TextReplacer(error) => error.fmt(formatter),
             Self::ConversionResource(error) => error.fmt(formatter),
             Self::NGram(error) => error.fmt(formatter),
+            Self::ModelAccess { path, source } => {
+                write!(formatter, "could not inspect {}: {source}", path.display())
+            }
+            Self::IncompleteLmTypoAssets { directory } => write!(
+                formatter,
+                "input typo-correction models in {} are incomplete; expected all of the fixed .marisa files",
+                directory.display()
+            ),
         }
     }
 }
@@ -92,6 +118,8 @@ impl Error for EngineOpenError {
             Self::TextReplacer(error) => Some(error),
             Self::ConversionResource(error) => Some(error),
             Self::NGram(error) => Some(error),
+            Self::ModelAccess { source, .. } => Some(source),
+            Self::IncompleteLmTypoAssets { .. } => None,
         }
     }
 }
@@ -233,6 +261,37 @@ impl SharedResources {
             model_path,
         )?));
         Ok(resources)
+    }
+
+    /// Loads the downloaded Zenzai model when it is installed.
+    ///
+    /// A missing download is a normal state: the daemon keeps the dictionary
+    /// conversion path. Any other access error, including a corrupt model, is
+    /// reported so a broken installation never silently degrades.
+    pub(super) fn load_zenz_model(
+        &mut self,
+        model_path: impl AsRef<Path>,
+    ) -> Result<(), EngineOpenError> {
+        let model_path = model_path.as_ref();
+        match fs::metadata(model_path) {
+            Ok(_) => {
+                self.zenz_model = Some(zenz::SharedZenzModel::from_llama(LlamaModel::load(
+                    model_path,
+                )?));
+                Ok(())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!(
+                    "beankey-daemon: Zenzai model is not installed at {}; continuing with dictionary conversion",
+                    model_path.display()
+                );
+                Ok(())
+            }
+            Err(source) => Err(EngineOpenError::ModelAccess {
+                path: model_path.to_path_buf(),
+                source,
+            }),
+        }
     }
 
     pub(super) fn load_hunspell(
@@ -412,8 +471,8 @@ impl SharedResources {
         &mut self,
         config: &crate::config::LmTypoCorrectionConfig,
         assets: &Path,
-    ) -> Result<(), NGramError> {
-        self.lm_typo_enabled = config.enabled;
+        models_directory: &Path,
+    ) -> Result<(), EngineOpenError> {
         self.lm_typo_config = LmTypoConfig {
             beam_size: config.beam_size,
             top_k: config.top_k,
@@ -424,19 +483,39 @@ impl SharedResources {
             transposition_cost: config.transposition_cost,
         };
         self.lm_typo_ngram = if config.enabled {
-            let bundled = TypoNGramConfig {
-                prefix: assets.join("input-ngram/lm_"),
-                tokenizer: assets.join("tokenizer.json"),
-                n: 5,
-                discount: 0.75,
-            };
-            let ngram = config.ngram.as_ref().unwrap_or(&bundled);
-            let model =
-                NGramLanguageModel::open(&ngram.prefix, &ngram.tokenizer, ngram.n, ngram.discount)?;
-            Some(Arc::new(model))
+            let directory = models_directory.join("lm-typo");
+            let mut installed = 0;
+            for name in LM_TYPO_MODEL_FILES {
+                let path = directory.join(name);
+                match fs::metadata(&path) {
+                    Ok(_) => installed += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(source) => {
+                        return Err(EngineOpenError::ModelAccess { path, source });
+                    }
+                }
+            }
+            if installed == 0 {
+                eprintln!(
+                    "beankey-daemon: input typo-correction models are not installed at {}; LM typo correction is disabled",
+                    directory.display()
+                );
+                None
+            } else if installed < LM_TYPO_MODEL_FILES.len() {
+                return Err(EngineOpenError::IncompleteLmTypoAssets { directory });
+            } else {
+                let model = NGramLanguageModel::open(
+                    directory.join("lm_"),
+                    assets.join("tokenizer.json"),
+                    LM_TYPO_MODEL_N,
+                    LM_TYPO_MODEL_DISCOUNT,
+                )?;
+                Some(Arc::new(model))
+            }
         } else {
             None
         };
+        self.lm_typo_enabled = self.lm_typo_ngram.is_some();
         Ok(())
     }
 }

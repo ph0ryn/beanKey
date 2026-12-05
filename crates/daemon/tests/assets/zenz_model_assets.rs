@@ -46,11 +46,60 @@ fn reply(response: protocol::Envelope) -> Result<protocol::StateResponse, protoc
     }
 }
 
-fn required_environment(name: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| panic!("{name} must identify the fixed test asset"))
+const MODELS_SETUP_HINT: &str = "run `beankey setup` to download the models";
+
+fn home_directory() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .expect("HOME must be set to resolve the default beanKey model path")
+}
+
+fn models_directory() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        home_directory().join("Library/Application Support/beanKey/models")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_directory().join(".local/share"))
+            .join("beankey/models")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        panic!(
+            "the default beanKey model path is only defined on macOS and Linux; set BEANKEY_TEST_MODEL and BEANKEY_TEST_INPUT_NGRAM"
+        )
+    }
+}
+
+fn fixed_model_path() -> PathBuf {
+    let path = std::env::var_os("BEANKEY_TEST_MODEL").map_or_else(
+        || models_directory().join("zenzai/model.gguf"),
+        PathBuf::from,
+    );
+    assert!(
+        path.is_file(),
+        "{} does not exist; {MODELS_SETUP_HINT}",
+        path.display()
+    );
+    path
+}
+
+fn fixed_input_ngram_directory() -> PathBuf {
+    let path = std::env::var_os("BEANKEY_TEST_INPUT_NGRAM")
+        .map_or_else(|| models_directory().join("lm-typo"), PathBuf::from);
+    assert!(
+        path.is_dir(),
+        "{} does not exist; {MODELS_SETUP_HINT}",
+        path.display()
+    );
+    path
 }
 
 #[test]
+#[ignore = "requires models from `beankey setup`"]
 fn converts_with_the_fixed_zenz_model_and_bundled_llama() {
     let mut engine = fixed_model_engine();
     start_input_session(&mut engine);
@@ -113,10 +162,11 @@ fn converts_with_the_fixed_zenz_model_and_bundled_llama() {
 }
 
 #[test]
+#[ignore = "requires models from `beankey setup`"]
 fn fixed_model_capacity_falls_back_without_losing_input_and_recovers() {
     use beankey_converter::ZenzLanguageModel;
 
-    let mut model = LlamaModel::load(required_environment("BEANKEY_TEST_MODEL")).unwrap();
+    let mut model = LlamaModel::load(fixed_model_path()).unwrap();
     let text = "ゐ".repeat(beankey_llama::CONTEXT_TOKEN_LIMIT + 1);
     assert!(model.tokenize(&text, false).unwrap().len() > beankey_llama::CONTEXT_TOKEN_LIMIT);
     let mut engine = Engine::open_with_zenz_model(dictionary_root(), Box::new(model)).unwrap();
@@ -177,8 +227,9 @@ fn fixed_model_capacity_falls_back_without_losing_input_and_recovers() {
 }
 
 #[test]
+#[ignore = "requires models from `beankey setup`"]
 fn fixed_llama_tokenizer_matches_the_upstream_tokenizer_asset() {
-    let model_path = required_environment("BEANKEY_TEST_MODEL");
+    let model_path = fixed_model_path();
     let tokenizer_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../converter/assets/tokenizer/tokenizer.json");
     let context = LlamaContext::load(model_path).unwrap();
@@ -199,11 +250,8 @@ fn fixed_llama_tokenizer_matches_the_upstream_tokenizer_asset() {
 }
 
 fn fixed_model_engine() -> Engine {
-    Engine::open_with_llama(
-        dictionary_root(),
-        required_environment("BEANKEY_TEST_MODEL"),
-    )
-    .expect("the fixed model and bundled llama.cpp must load")
+    Engine::open_with_llama(dictionary_root(), fixed_model_path())
+        .expect("the fixed model and bundled llama.cpp must load")
 }
 
 fn start_input_session(engine: &mut Engine) {
@@ -356,6 +404,7 @@ fn reference_selections() -> &'static [protocol::StateResponse] {
 }
 
 #[test]
+#[ignore = "requires models from `beankey setup`"]
 fn inference_history_preserves_rich_candidates_and_commits() {
     let references = reference_selections();
     let mut reversed = HISTORY_INPUTS;
@@ -390,6 +439,7 @@ fn inference_history_preserves_rich_candidates_and_commits() {
 }
 
 #[test]
+#[ignore = "requires models from `beankey setup`"]
 fn matches_the_fixed_upstream_full_conversion_regressions() {
     // One engine and one session cover every sentence: each case resets the
     // session instead of loading the model and its dictionary again.
@@ -436,6 +486,7 @@ fn matches_the_fixed_upstream_full_conversion_regressions() {
 }
 
 #[test]
+#[ignore = "requires models from `beankey setup`"]
 fn matches_the_pending_roman_upstream_regression() {
     let mut engine = fixed_model_engine();
     start_input_session(&mut engine);
@@ -459,11 +510,12 @@ fn matches_the_pending_roman_upstream_regression() {
 }
 
 #[test]
+#[ignore = "requires models from `beankey setup`"]
 fn recovers_the_fixed_upstream_roman_typo_regression() {
     let tables = InputTableRegistry::new();
     let mut composing = ComposingText::new();
     composing.insert_str("ojsyougozainasu", InputStyle::RomanToKana, &tables);
-    let mut model = LlamaModel::load(required_environment("BEANKEY_TEST_MODEL")).unwrap();
+    let mut model = LlamaModel::load(fixed_model_path()).unwrap();
     let candidates = experimental_typo_correction(
         &mut model,
         "やあ、",
@@ -492,10 +544,12 @@ fn recovers_the_fixed_upstream_roman_typo_regression() {
 }
 
 #[test]
+#[ignore = "requires models from `beankey setup`"]
 fn runs_the_server_executable_with_the_fixed_assets() {
     let package = TempDir::new().unwrap();
     let root = package.path().join("relocated 日本語");
     let executable = root.join("bin/beankey-daemon");
+    let models = package.path().join("models");
     if let Some(source) = std::env::var_os("BEANKEY_TEST_PACKAGE") {
         assert!(
             Command::new("cp")
@@ -507,7 +561,6 @@ fn runs_the_server_executable_with_the_fixed_assets() {
                 .success()
         );
     } else {
-        let model = required_environment("BEANKEY_TEST_MODEL");
         let dictionaries =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../converter/assets/dictionary");
         let assets = root.join("share/beankey");
@@ -516,11 +569,6 @@ fn runs_the_server_executable_with_the_fixed_assets() {
         fs::copy(env!("CARGO_BIN_EXE_beankey-daemon"), &executable).unwrap();
         for (name, path) in [
             ("dictionary", dictionary_root()),
-            ("model.gguf", PathBuf::from(model)),
-            (
-                "input-ngram",
-                PathBuf::from(required_environment("BEANKEY_TEST_INPUT_NGRAM")),
-            ),
             (
                 "tokenizer.json",
                 Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -536,6 +584,7 @@ fn runs_the_server_executable_with_the_fixed_assets() {
             std::os::unix::fs::symlink(path, assets.join(name)).unwrap();
         }
     }
+    install_test_models(&models);
     let runtime = TempDir::new().unwrap();
     let config_path = runtime.path().join("config.toml");
     fs::write(
@@ -581,6 +630,8 @@ flash_attention = true
         .arg(runtime.path())
         .arg("--learning-directory")
         .arg(&learning_directory)
+        .arg("--models-directory")
+        .arg(&models)
         .spawn()
         .unwrap();
     let daemon = ChildGuard(&mut daemon);
@@ -699,44 +750,25 @@ flash_attention = true
         }
         thread::sleep(Duration::from_millis(20));
     }
-    verify_ngram_asset_failures(&root.join("share/beankey"));
 }
 
-fn verify_ngram_asset_failures(assets: &Path) {
-    let missing = TempDir::new().unwrap();
-    for entry in fs::read_dir(assets).unwrap() {
-        let entry = entry.unwrap();
-        if entry.file_name() != "input-ngram" {
-            std::os::unix::fs::symlink(entry.path(), missing.path().join(entry.file_name()))
-                .unwrap();
-        }
+/// Mirrors the fixed layout that `beankey setup` installs under the models directory.
+fn install_test_models(directory: &Path) {
+    let zenzai = directory.join("zenzai");
+    fs::create_dir_all(&zenzai).unwrap();
+    std::os::unix::fs::symlink(fixed_model_path(), zenzai.join("model.gguf")).unwrap();
+    let lm_typo = directory.join("lm-typo");
+    fs::create_dir_all(&lm_typo).unwrap();
+    let source = fixed_input_ngram_directory();
+    for name in [
+        "lm_c_abc.marisa",
+        "lm_c_bc.marisa",
+        "lm_r_xbx.marisa",
+        "lm_u_abx.marisa",
+        "lm_u_xbc.marisa",
+    ] {
+        std::os::unix::fs::symlink(source.join(name), lm_typo.join(name)).unwrap();
     }
-    let learning = TempDir::new().unwrap();
-    let mut config = beankey_daemon::DaemonConfig::parse("[lm_typo]\nenabled = true\n").unwrap();
-    assert!(
-        matches!(
-            Engine::open_with_config(&config, missing.path(), learning.path()),
-            Err(beankey_daemon::EngineOpenError::NGram(_))
-        ),
-        "an enabled correction API must fail startup without its bundled ngram"
-    );
-    config.lm_typo.enabled = false;
-    Engine::open_with_config(&config, missing.path(), learning.path()).unwrap();
-
-    config.lm_typo.enabled = true;
-    config.lm_typo.ngram = Some(beankey_daemon::TypoNGramConfig {
-        prefix: missing.path().join("nonexistent/lm_"),
-        tokenizer: assets.join("tokenizer.json"),
-        n: 5,
-        discount: 0.75,
-    });
-    assert!(
-        matches!(
-            Engine::open_with_config(&config, assets, learning.path()),
-            Err(beankey_daemon::EngineOpenError::NGram(_))
-        ),
-        "an invalid explicit model must not fall back to the available bundled ngram"
-    );
 }
 
 fn exchange_payload(

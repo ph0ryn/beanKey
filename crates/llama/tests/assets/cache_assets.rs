@@ -51,9 +51,7 @@ fn reference_logits() -> &'static [ReferenceLogits] {
 }
 
 fn fixed_context() -> LlamaContext {
-    let model = std::env::var("BEANKEY_TEST_MODEL")
-        .expect("BEANKEY_TEST_MODEL must identify the fixed GGUF model");
-    LlamaContext::load(model).unwrap()
+    LlamaContext::load(crate::model_assets::fixed_model()).unwrap()
 }
 
 fn long_tokens(context: &LlamaContext, prompt: &str) -> Vec<i32> {
@@ -162,6 +160,7 @@ fn compare_shared_prefix(context: &mut LlamaContext, prompt_index: usize, histor
 }
 
 #[test]
+#[ignore = "requires models from `beankey setup`"]
 fn isolated_prefix_sharing_preserves_logits() {
     for (prompt_index, prompt) in PROMPTS.iter().enumerate() {
         // No previous prompt history affects allocation. Retain the numerical
@@ -176,6 +175,7 @@ fn isolated_prefix_sharing_preserves_logits() {
 }
 
 #[test]
+#[ignore = "requires models from `beankey setup`"]
 fn oversized_requests_preserve_the_context_for_shorter_input() {
     let mut context = fixed_context();
     let tokens = context.tokenize(PROMPTS[0], true).unwrap();
@@ -198,6 +198,7 @@ fn oversized_requests_preserve_the_context_for_shorter_input() {
 }
 
 #[test]
+#[ignore = "requires models from `beankey setup`"]
 fn invalid_tokens_are_rejected_before_kv_mutation() {
     for (sequence, other_sequence) in [
         (LlamaSequence::Evaluation, LlamaSequence::InputPrediction),
@@ -242,6 +243,7 @@ fn invalid_tokens_are_rejected_before_kv_mutation() {
 }
 
 #[test]
+#[ignore = "requires models from `beankey setup`"]
 fn cooperative_cancellation_aborts_only_the_target_sequence() {
     let mut context = fixed_context();
     let vocabulary_size = context.vocabulary_size();
@@ -285,6 +287,7 @@ fn cooperative_cancellation_aborts_only_the_target_sequence() {
 }
 
 #[test]
+#[ignore = "requires models from `beankey setup`"]
 fn prefix_cached_decoding_matches_cold_decode_across_ubatches() {
     let mut context = fixed_context();
     let vocabulary_size = context.vocabulary_size();
@@ -322,6 +325,7 @@ fn prefix_cached_decoding_matches_cold_decode_across_ubatches() {
 }
 
 #[test]
+#[ignore = "requires models from `beankey setup`"]
 fn unified_kv_eviction_cold_retries_and_keeps_decoding() {
     let mut context = fixed_context();
     let vocabulary_size = context.vocabulary_size();
@@ -371,6 +375,7 @@ fn unified_kv_eviction_cold_retries_and_keeps_decoding() {
 }
 
 #[test]
+#[ignore = "requires models from `beankey setup`"]
 fn prompt_history_preserves_token_predictions() {
     let forward: Vec<usize> = (0..PROMPTS.len()).collect();
     let mut reversed = forward.clone();

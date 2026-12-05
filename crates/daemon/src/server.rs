@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -452,7 +452,7 @@ fn acquire_lock(lock: &File, socket_path: &Path) -> Result<(), ServerError> {
     // SAFETY: flock only inspects the valid descriptor and does not retain pointers.
     let result = unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if result == 0 {
-        return Ok(());
+        return record_process_id(lock);
     }
     let error = io::Error::last_os_error();
     if error.raw_os_error() == Some(libc::EWOULDBLOCK) {
@@ -463,6 +463,18 @@ fn acquire_lock(lock: &File, socket_path: &Path) -> Result<(), ServerError> {
         };
     }
     Err(ServerError::Lock(error))
+}
+
+/// Publishes the owning process ID so external tooling such as `beankey setup`
+/// can stop a running daemon without guessing.
+fn record_process_id(lock: &File) -> Result<(), ServerError> {
+    let mut lock = lock;
+    lock.set_len(0).map_err(ServerError::Lock)?;
+    lock.seek(SeekFrom::Start(0)).map_err(ServerError::Lock)?;
+    lock.write_all(format!("{}\n", std::process::id()).as_bytes())
+        .map_err(ServerError::Lock)?;
+    lock.flush().map_err(ServerError::Lock)?;
+    lock.sync_data().map_err(ServerError::Lock)
 }
 
 fn remove_stale_socket(path: &Path, uid: u32) -> Result<(), ServerError> {
@@ -1123,6 +1135,16 @@ mod tests {
         drop(unused);
         assert!(DaemonServer::reserve(root.path(), "beankey/daemon.sock").is_ok());
         assert!(!socket.exists());
+    }
+
+    #[test]
+    fn records_the_owning_process_id_in_the_daemon_lock() {
+        let root = TempDir::new().unwrap();
+        let reservation = DaemonServer::reserve(root.path(), "beankey/daemon.sock").unwrap();
+
+        let recorded = fs::read_to_string(root.path().join("beankey/daemon.lock")).unwrap();
+        assert_eq!(recorded, format!("{}\n", std::process::id()));
+        drop(reservation);
     }
 
     #[test]

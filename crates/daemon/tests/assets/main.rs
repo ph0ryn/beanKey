@@ -6,5 +6,6 @@
 
 mod config;
 mod engine_assets;
+mod models_assets;
 mod server_assets;
 mod zenz_model_assets;

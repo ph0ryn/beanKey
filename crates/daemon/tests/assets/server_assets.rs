@@ -115,6 +115,7 @@ fn duplicate_launch_checks_the_lock_before_opening_resources() {
     fs::write(&config, "").unwrap();
     beankey_daemon::DaemonConfig::load(&config).unwrap();
     let learning = runtime.path().join("learning");
+    let models = runtime.path().join("models");
     let launch = || {
         Command::new(env!("CARGO_BIN_EXE_beankey-daemon"))
             .arg("--config")
@@ -123,6 +124,8 @@ fn duplicate_launch_checks_the_lock_before_opening_resources() {
             .arg(runtime.path())
             .arg("--learning-directory")
             .arg(&learning)
+            .arg("--models-directory")
+            .arg(&models)
             .output()
             .unwrap()
     };

@@ -20,7 +20,7 @@ pub use config::{
     ConversionConfig, DaemonConfig, DaemonConfigError, InferenceConfig, InputStyleConfig,
     KeyboardLanguageConfig, LearningConfig, LearningModeConfig, LmTypoCorrectionConfig,
     PersonalizationConfig, PredictionConfig, PunctuationStyleConfig, TypoCorrectionConfig,
-    TypoNGramConfig, ZenzConfig,
+    ZenzConfig,
 };
 pub use engine::{ConversionResourceError, DaemonRuntime, Engine, EngineOpenError};
 pub use server::{DaemonServer, DaemonServerReservation, ServerError};

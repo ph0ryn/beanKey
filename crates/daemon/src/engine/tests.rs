@@ -73,6 +73,27 @@ fn dictionary_root() -> PathBuf {
         .join("../converter/assets/dictionary/azookeyKanaKanji/Dictionary")
 }
 
+/// Mirrors the fixed `lm-typo` layout that `beankey setup` installs.
+fn install_lm_typo_models(models_directory: &Path, source: &Path) {
+    let directory = models_directory.join("lm-typo");
+    std::fs::create_dir_all(&directory).unwrap();
+    for name in [
+        "lm_c_abc.marisa",
+        "lm_r_xbx.marisa",
+        "lm_u_abx.marisa",
+        "lm_u_xbc.marisa",
+    ] {
+        std::fs::copy(source.join(name), directory.join(name)).unwrap();
+    }
+    // The fixed archive ships lm_c_bc.marisa, which the converter does not
+    // open but the installed layout still contains.
+    std::fs::copy(
+        source.join("lm_c_abc.marisa"),
+        directory.join("lm_c_bc.marisa"),
+    )
+    .unwrap();
+}
+
 struct GreekCompleter;
 
 struct BackspaceTypoModel {
@@ -1260,24 +1281,20 @@ fn loads_fixed_format_personalization_models() {
 #[test]
 fn exposes_lm_typo_candidates_through_the_daemon_state() {
     let dictionary = dictionary_root();
-    let ngram = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../converter/tests/data/ngram/lm");
-    let tokenizer = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../converter/assets/tokenizer/tokenizer.json");
+    let ngram = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../converter/tests/data/ngram");
+    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../converter/assets/tokenizer");
+    let models = tempfile::TempDir::new().unwrap();
+    install_lm_typo_models(models.path(), &ngram);
     let mut engine = Engine::open(dictionary).unwrap();
     resources_mut(&mut engine)
         .load_lm_typo(
             &crate::LmTypoCorrectionConfig {
                 enabled: true,
-                ngram: Some(crate::TypoNGramConfig {
-                    prefix: ngram,
-                    tokenizer,
-                    n: 2,
-                    discount: 0.75,
-                }),
                 max_steps: Some(0),
                 ..Default::default()
             },
-            Path::new(env!("CARGO_MANIFEST_DIR")),
+            &assets,
+            models.path(),
         )
         .unwrap();
     let request = |request_id, payload| envelope(request_id, "typo", payload);

@@ -125,18 +125,21 @@ bool serveKeys(int connection) {
 // The engine starts this executable as a daemon. Observe its actual arguments
 // and gate readiness without loading a conversion model. Bound every child wait.
 int daemon(int argc, char **argv) {
-  if (argc != 7 || std::string(argv[1]) != "--config" ||
+  if (argc != 9 || std::string(argv[1]) != "--config" ||
       std::string(argv[3]) != "--runtime-root" ||
-      std::string(argv[5]) != "--learning-directory") {
+      std::string(argv[5]) != "--learning-directory" ||
+      std::string(argv[7]) != "--models-directory") {
     return 1;
   }
   const std::filesystem::path runtime = argv[4];
   {
     std::ofstream output(runtime / "config-path");
     output << argv[2];
+    std::ofstream models(runtime / "models-path");
+    models << argv[8];
     std::ofstream marker(runtime / "launches", std::ios::app);
     marker << "launch\n";
-    if (!output || !marker) {
+    if (!output || !models || !marker) {
       return 1;
     }
   }
@@ -193,7 +196,8 @@ bool startup(const std::filesystem::path &root,
   if (setenv("HOME", (root / "home").c_str(), 1) != 0 ||
       setenv("XDG_CONFIG_HOME", xdgConfig.c_str(), 1) != 0 ||
       setenv("XDG_RUNTIME_DIR", runtime.c_str(), 1) != 0 ||
-      setenv("XDG_STATE_HOME", (root / "state").c_str(), 1) != 0) {
+      setenv("XDG_STATE_HOME", (root / "state").c_str(), 1) != 0 ||
+      unsetenv("XDG_DATA_HOME") != 0) {
     return false;
   }
   char name[] = "beankey-startup-test";
@@ -292,8 +296,8 @@ bool startup(const std::filesystem::path &root,
                                          .toString() == "あ" &&
                                  inputContext.statusArea()
                                          .actions(fcitx::StatusGroup::InputMethod)
-                                         .size() == 1,
-                             "fresh input or learning action was lost after preparation") &&
+                                         .size() == 3,
+                             "fresh input or status actions were lost after preparation") &&
                                  valid;
                          fcitx::InputContextEvent out(
                              &inputContext, fcitx::EventType::InputContextFocusOut);
@@ -301,7 +305,7 @@ bool startup(const std::filesystem::path &root,
                          valid = report(
                              inputContext.statusArea()
                                  .actions(fcitx::StatusGroup::InputMethod).empty(),
-                             "learning action remained after session teardown") &&
+                             "status actions remained after session teardown") &&
                                  valid;
                          sent = true;
                        }
@@ -340,6 +344,14 @@ bool startup(const std::filesystem::path &root,
   std::getline(input, actual);
   valid = report(input && actual == expected,
                  "daemon received the wrong configuration path") && valid;
+  std::ifstream modelsInput(runtime / "models-path");
+  std::string actualModels;
+  std::getline(modelsInput, actualModels);
+  valid = report(modelsInput &&
+                     actualModels ==
+                         (root / "home/.local/share/beankey/models").string(),
+                 "daemon received the wrong models directory") &&
+          valid;
   if (mode == "gated") {
     std::ifstream finished(runtime / "daemon-finished");
     int status = 1;
@@ -356,7 +368,7 @@ bool startup(const std::filesystem::path &root,
 int main(int argc, char **argv) {
   if (argc > 1) {
     const int status = daemon(argc, argv);
-    if (argc == 7) {
+    if (argc == 9) {
       std::ofstream(std::filesystem::path(argv[4]) / "daemon-finished",
                     std::ios::app) << status << '\n';
     }

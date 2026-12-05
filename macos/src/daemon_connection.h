@@ -10,6 +10,8 @@ struct BKDaemonResult {
 };
 
 @interface BKDaemonConnection : NSObject
++ (NSString *)modelsDirectoryForHome:(NSString *)home;
++ (NSURL *)cliURLForBundle:(NSBundle *)bundle;
 + (instancetype)sharedConnection;
 - (instancetype)initWithSocketPath:(NSString *)path
                           launcher:(BOOL (^)(void))launcher;

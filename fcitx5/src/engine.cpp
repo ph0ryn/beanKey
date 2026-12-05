@@ -5,6 +5,7 @@
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>
+#include <fcitx-utils/log.h>
 #include <fcitx-utils/misc.h>
 #include <fcitx-utils/textformatflags.h>
 #include <fcitx-utils/utf8.h>
@@ -20,10 +21,15 @@
 #include <fcitx/userinterfacemanager.h>
 
 #include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
+#include <cstring>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -84,6 +90,47 @@ std::string learningDirectoryPath() {
     stateRoot = home + "/.local/state";
   }
   return stateRoot + "/beankey/learning";
+}
+
+std::string modelsDirectoryPath() {
+  auto dataRoot = absoluteEnvironmentPath("XDG_DATA_HOME");
+  if (dataRoot.empty()) {
+    const auto home = absoluteEnvironmentPath("HOME");
+    if (home.empty()) {
+      return {};
+    }
+    dataRoot = home + "/.local/share";
+  }
+  return dataRoot + "/beankey/models";
+}
+
+// Runs the fixed-path CLI without searching PATH. Returns the exit status, or
+// a negative errno when the process could not be started or awaited.
+int runSetupCommand(const std::string &cliPath, const std::string &target) {
+  std::string executable = cliPath;
+  std::string command = "setup";
+  std::string subject = target;
+  std::array<char *, 4> argv{executable.data(), command.data(), subject.data(),
+                             nullptr};
+  const pid_t pid = ::fork();
+  if (pid < 0) {
+    return -errno;
+  }
+  if (pid == 0) {
+    // Only async-signal-safe calls are allowed between fork and exec.
+    ::execv(executable.c_str(), argv.data());
+    ::_exit(127);
+  }
+  int status = 0;
+  while (::waitpid(pid, &status, 0) < 0) {
+    if (errno != EINTR) {
+      return -errno;
+    }
+  }
+  if (WIFEXITED(status)) {
+    return WEXITSTATUS(status);
+  }
+  return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -EIO;
 }
 
 std::string socketPath(const std::string &runtimeRoot) {
@@ -602,6 +649,7 @@ BeanKeyEngine::BeanKeyEngine(Instance *instance, BeanKeyEngineOptions options)
     : instance_(instance), options_(std::move(options)),
       runtimeRoot_(runtimeRootPath()),
       learningDirectory_(learningDirectoryPath()),
+      modelsDirectory_(modelsDirectoryPath()),
       client_(std::make_shared<beankey::Client>(socketPath(runtimeRoot_))),
       factory_([this](InputContext &inputContext) {
         return new BeanKeyState(&inputContext, this);
@@ -617,6 +665,20 @@ BeanKeyEngine::BeanKeyEngine(Instance *instance, BeanKeyEngineOptions options)
       });
   resetLearningAction_.registerAction("beankey-reset-learning",
                                       &instance_->userInterfaceManager());
+  setupZenzaiAction_.setShortText("Setup Zenzai model");
+  setupZenzaiAction_.setLongText(
+      "Download and install the Zenzai conversion model");
+  setupZenzaiAction_.connect<SimpleAction::Activated>(
+      [this](InputContext *) { setupModel("zenzai", zenzaiSetupRunning_); });
+  setupZenzaiAction_.registerAction("beankey-setup-zenzai",
+                                    &instance_->userInterfaceManager());
+  setupLmTypoAction_.setShortText("Setup typo correction model");
+  setupLmTypoAction_.setLongText(
+      "Download and install the typo correction model");
+  setupLmTypoAction_.connect<SimpleAction::Activated>(
+      [this](InputContext *) { setupModel("lm-typo", lmTypoSetupRunning_); });
+  setupLmTypoAction_.registerAction("beankey-setup-lm-typo",
+                                    &instance_->userInterfaceManager());
 }
 
 BeanKeyEngine::~BeanKeyEngine() {
@@ -644,16 +706,29 @@ void BeanKeyEngine::syncLearningAction(InputContext *inputContext) {
   }
 }
 
+void BeanKeyEngine::syncSetupActions(InputContext *inputContext) {
+  const auto actions =
+      inputContext->statusArea().actions(StatusGroup::InputMethod);
+  for (auto *action : {&setupZenzaiAction_, &setupLmTypoAction_}) {
+    if (std::find(actions.begin(), actions.end(), action) == actions.end()) {
+      inputContext->statusArea().addAction(StatusGroup::InputMethod, action);
+    }
+  }
+}
+
 void BeanKeyEngine::activate(const InputMethodEntry &,
                              InputContextEvent &event) {
   state(event.inputContext())->focusIn();
   syncLearningAction(event.inputContext());
+  syncSetupActions(event.inputContext());
 }
 
 void BeanKeyEngine::deactivate(const InputMethodEntry &,
                                InputContextEvent &event) {
   state(event.inputContext())
       ->focusOut(event.type() == EventType::InputContextSwitchInputMethod);
+  event.inputContext()->statusArea().removeAction(&setupZenzaiAction_);
+  event.inputContext()->statusArea().removeAction(&setupLmTypoAction_);
 }
 
 void BeanKeyEngine::keyEvent(const InputMethodEntry &, KeyEvent &event) {
@@ -687,14 +762,14 @@ bool BeanKeyEngine::ensureConnected() {
     ++connectionGeneration_;
     return true;
   }
-  if (learningDirectory_.empty()) {
+  if (learningDirectory_.empty() || modelsDirectory_.empty()) {
     return false;
   }
   preparing_ = true;
   // This waits only for Fcitx's intermediate launcher, not daemon readiness.
   startProcess({options_.daemonPath, "--config", configFilePath(),
                 "--runtime-root", runtimeRoot_, "--learning-directory",
-                learningDirectory_});
+                learningDirectory_, "--models-directory", modelsDirectory_});
   auto prepared = std::make_shared<beankey::Client>(socketPath(runtimeRoot_));
   const auto alive = alive_;
   preparationThread_ = std::jthread([this, prepared, alive](std::stop_token stop) {
@@ -735,6 +810,31 @@ bool BeanKeyEngine::ensureConnected() {
 void BeanKeyEngine::invalidateConnection() {
   client_->disconnect();
   ++connectionGeneration_;
+}
+
+void BeanKeyEngine::setupModel(
+    std::string target, const std::shared_ptr<std::atomic<bool>> &running) {
+  if (running->exchange(true)) {
+    FCITX_INFO() << "beankey setup " << target << ": already running";
+    return;
+  }
+  const std::string cliPath = BEANKEY_CLI_PATH;
+  // The thread never touches the engine, so a detached run cannot outlive it.
+  std::thread([target = std::move(target), running, cliPath]() {
+    FCITX_INFO() << "beankey setup " << target << ": started (" << cliPath
+                 << ")";
+    const int status = runSetupCommand(cliPath, target);
+    if (status == 0) {
+      FCITX_INFO() << "beankey setup " << target << ": completed";
+    } else if (status < 0) {
+      FCITX_WARN() << "beankey setup " << target
+                   << ": could not start: " << std::strerror(-status);
+    } else {
+      FCITX_WARN() << "beankey setup " << target << ": exited with status "
+                   << status;
+    }
+    running->store(false);
+  }).detach();
 }
 
 std::chrono::milliseconds BeanKeyEngine::requestTimeout() const {

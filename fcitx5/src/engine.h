@@ -97,12 +97,16 @@ public:
 private:
   friend class BeanKeyState;
   void syncLearningAction(InputContext *inputContext);
+  void syncSetupActions(InputContext *inputContext);
+  void setupModel(std::string target,
+                  const std::shared_ptr<std::atomic<bool>> &running);
   void invalidateConnection();
 
   Instance *instance_;
   BeanKeyEngineOptions options_;
   std::string runtimeRoot_;
   std::string learningDirectory_;
+  std::string modelsDirectory_;
   std::shared_ptr<beankey::Client> client_;
   std::uint64_t connectionGeneration_ = 0;
   EventDispatcher preparationDispatcher_;
@@ -115,6 +119,13 @@ private:
   std::chrono::steady_clock::time_point retryAfter_{};
   FactoryFor<BeanKeyState> factory_;
   SimpleAction resetLearningAction_;
+  SimpleAction setupZenzaiAction_;
+  SimpleAction setupLmTypoAction_;
+  // Shared with the background setup thread, which never touches the engine.
+  std::shared_ptr<std::atomic<bool>> zenzaiSetupRunning_ =
+      std::make_shared<std::atomic<bool>>(false);
+  std::shared_ptr<std::atomic<bool>> lmTypoSetupRunning_ =
+      std::make_shared<std::atomic<bool>>(false);
 };
 
 } // namespace fcitx

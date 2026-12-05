@@ -15,6 +15,7 @@ find_library(IMAGEIO_FRAMEWORK ImageIO REQUIRED)
 find_library(COREGRAPHICS_FRAMEWORK CoreGraphics REQUIRED)
 find_library(COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
 set(BEANKEY_DAEMON_PATH "" CACHE FILEPATH "Absolute daemon executable path")
+set(BEANKEY_CLI_PATH "" CACHE FILEPATH "Absolute CLI executable path")
 
 add_library(beankey-macos-input STATIC src/key_event.mm src/text_input.mm
   src/daemon_connection.mm src/candidate_panel.mm src/input_session.mm)
@@ -22,7 +23,8 @@ target_compile_features(beankey-macos-input PUBLIC cxx_std_20)
 target_compile_options(beankey-macos-input PUBLIC -fobjc-arc PRIVATE -Wall -Wextra -Werror)
 target_include_directories(beankey-macos-input PUBLIC src)
 target_compile_definitions(beankey-macos-input PRIVATE
-  BEANKEY_DAEMON_PATH="${BEANKEY_DAEMON_PATH}")
+  BEANKEY_DAEMON_PATH="${BEANKEY_DAEMON_PATH}"
+  BEANKEY_CLI_PATH="${BEANKEY_CLI_PATH}")
 target_link_libraries(beankey-macos-input PUBLIC beankey-ipc ${COCOA_FRAMEWORK} ${IMK_FRAMEWORK} ${CARBON_FRAMEWORK})
 add_executable(beanKey MACOSX_BUNDLE src/main.mm src/input_controller.mm)
 add_executable(beankey-make-icon src/make_icon.cpp)
@@ -64,7 +66,8 @@ if(BUILD_TESTING)
   add_executable(beankey-macos-config-test tests/config_path_test.mm)
   target_compile_options(beankey-macos-config-test PRIVATE -fobjc-arc -Wall -Wextra -Werror)
   target_compile_definitions(beankey-macos-config-test PRIVATE
-    BEANKEY_DAEMON_PATH="${BEANKEY_DAEMON_PATH}")
+    BEANKEY_DAEMON_PATH="${BEANKEY_DAEMON_PATH}"
+    BEANKEY_CLI_PATH="${BEANKEY_CLI_PATH}")
   target_link_libraries(beankey-macos-config-test PRIVATE beankey-macos-input)
   add_test(NAME beankey-macos-config COMMAND beankey-macos-config-test)
   add_test(NAME beankey-macos-install COMMAND /bin/bash

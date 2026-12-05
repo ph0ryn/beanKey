@@ -548,6 +548,18 @@ int main() {
                            "Reset learning",
                    "learning reset is not exposed in the Fcitx status area") &&
             valid;
+    const auto hasShortText = [&](const char *text) {
+      return std::any_of(statusActions.begin(), statusActions.end(),
+                         [&](fcitx::Action *action) {
+                           return action->shortText(&inputContext) == text;
+                         });
+    };
+    valid = report(statusActions.size() == 3 &&
+                       hasShortText("Setup Zenzai model") &&
+                       hasShortText("Setup typo correction model"),
+                   "model setup actions are not exposed in the Fcitx status "
+                   "area") &&
+            valid;
 
     valid = report(press(fcitx::Key(FcitxKey_a)),
                    "consumed printable key was not accepted") &&

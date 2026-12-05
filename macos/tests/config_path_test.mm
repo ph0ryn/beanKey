@@ -96,6 +96,29 @@ int main() {
                           @"Contents/Resources/beankey/bin/beankey-daemon"]],
               "Daemon path follows relocated bundle resources without PATH lookup");
     }
+    NSURL *originalCli = [BKDaemonConnection cliURLForBundle:originalBundle];
+    NSURL *movedCli = [BKDaemonConnection cliURLForBundle:movedBundle];
+    NSString *cliOverride = @BEANKEY_CLI_PATH;
+    if (cliOverride.length) {
+      require([originalCli.path isEqualToString:cliOverride] &&
+                  [movedCli.path isEqualToString:cliOverride],
+              "Explicit CLI path is unchanged by bundle relocation");
+    } else {
+      require([originalCli.path
+                  isEqualToString:
+                      [original stringByAppendingPathComponent:
+                                    @"Contents/Resources/beankey/bin/beankey"]] &&
+                  [movedCli.path
+                      isEqualToString:
+                          [moved stringByAppendingPathComponent:
+                                     @"Contents/Resources/beankey/bin/beankey"]],
+              "CLI path follows relocated bundle resources without PATH lookup");
+    }
+    require([[BKDaemonConnection modelsDirectoryForHome:home]
+                isEqualToString:
+                    [home stringByAppendingPathComponent:
+                              @"Library/Application Support/beanKey/models"]],
+            "Models directory uses the standard Application Support location");
     require([files removeItemAtPath:home error:nil],
             "Remove temporary home directory");
   }

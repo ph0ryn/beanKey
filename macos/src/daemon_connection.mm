@@ -47,6 +47,16 @@ constexpr auto kStartupTimeout = std::chrono::seconds(30);
   return [bundle.resourceURL
       URLByAppendingPathComponent:@"beankey/bin/beankey-daemon"];
 }
++ (NSURL *)cliURLForBundle:(NSBundle *)bundle {
+  NSString *path = @BEANKEY_CLI_PATH;
+  if (path.length)
+    return [NSURL fileURLWithPath:path];
+  return [bundle.resourceURL URLByAppendingPathComponent:@"beankey/bin/beankey"];
+}
++ (NSString *)modelsDirectoryForHome:(NSString *)home {
+  return [home stringByAppendingPathComponent:
+                   @"Library/Application Support/beanKey/models"];
+}
 + (instancetype)sharedConnection {
   static BKDaemonConnection *connection;
   static dispatch_once_t once;
@@ -56,6 +66,7 @@ constexpr auto kStartupTimeout = std::chrono::seconds(30);
         stringByAppendingPathComponent:@"Library/Caches/beanKey/runtime"];
     NSString *learning = [home stringByAppendingPathComponent:
         @"Library/Application Support/beanKey/learning"];
+    NSString *models = [BKDaemonConnection modelsDirectoryForHome:home];
     connection = [[self alloc]
         initWithSocketPath:
             [runtime stringByAppendingPathComponent:@"beankey/daemon.sock"]
@@ -83,7 +94,8 @@ constexpr auto kStartupTimeout = std::chrono::seconds(30);
                         daemonURLForBundle:NSBundle.mainBundle];
                     task.arguments = @[
                       @"--config", configPath, @"--runtime-root", runtime,
-                      @"--learning-directory", learning
+                      @"--learning-directory", learning, @"--models-directory",
+                      models
                     ];
                     NSString *logs = [NSHomeDirectory()
                         stringByAppendingPathComponent:@"Library/Logs/beanKey"];

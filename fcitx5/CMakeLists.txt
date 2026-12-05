@@ -16,6 +16,7 @@ find_package(Threads REQUIRED)
 add_subdirectory(../ipc ${CMAKE_CURRENT_BINARY_DIR}/ipc)
 
 set(BEANKEY_DAEMON_PATH "${CMAKE_INSTALL_FULL_BINDIR}/beankey-daemon" CACHE FILEPATH "Absolute beanKey daemon path")
+set(BEANKEY_CLI_PATH "${CMAKE_INSTALL_FULL_BINDIR}/beankey" CACHE FILEPATH "Absolute beanKey CLI path")
 set(BEANKEY_CONFIG_PATH "/etc/beankey/config.toml" CACHE FILEPATH "Internal daemon configuration path")
 set(BEANKEY_REQUEST_TIMEOUT_MS "5000" CACHE STRING "Synchronous daemon request deadline")
 
@@ -36,6 +37,7 @@ target_compile_features(beankey-engine PUBLIC cxx_std_20)
 target_compile_options(beankey-engine PRIVATE -Wall -Wextra -Wpedantic -Werror)
 target_compile_definitions(beankey-engine PRIVATE
   BEANKEY_DAEMON_PATH="${BEANKEY_DAEMON_PATH}"
+  BEANKEY_CLI_PATH="${BEANKEY_CLI_PATH}"
   BEANKEY_CONFIG_PATH="${BEANKEY_CONFIG_PATH}"
   BEANKEY_REQUEST_TIMEOUT_MS=${BEANKEY_REQUEST_TIMEOUT_MS}
 )

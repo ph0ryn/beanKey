@@ -36,14 +36,12 @@
         system:
         let
           pkgs = pkgsFor system;
-          assets = import ./nix/assets.nix { inherit pkgs; };
           craneLib = crane.mkLib pkgs;
-          runtimePackages = import ./nix/packages.nix { inherit assets craneLib pkgs; };
-          publishedPackages = assets // runtimePackages;
+          publishedPackages = import ./nix/packages.nix { inherit craneLib pkgs; };
         in
         publishedPackages
         // {
-          default = pkgs.linkFarm "beankey-${runtimePackages.daemon.version}" (
+          default = pkgs.linkFarm "beankey-${publishedPackages.daemon.version}" (
             pkgs.lib.mapAttrsToList (name: path: { inherit name path; }) publishedPackages
           );
         }
@@ -52,7 +50,6 @@
       devShells = forAllSystems (system: {
         default = import ./nix/dev-shell.nix {
           pkgs = pkgsFor system;
-          inherit (self.packages.${system}) model input-ngram;
         };
       });
 

@@ -40,6 +40,7 @@ pkgs.stdenv.mkDerivation {
       -DCMAKE_INSTALL_PREFIX="$out" \
       -DCMAKE_INSTALL_LIBDIR=lib \
       -DBEANKEY_DAEMON_PATH='${daemon}/bin/beankey-daemon' \
+      -DBEANKEY_CLI_PATH='${daemon}/bin/beankey' \
       -DBEANKEY_CONFIG_PATH=/etc/beankey/config.toml
     runHook postConfigure
   '';

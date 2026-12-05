@@ -1,5 +1,4 @@
 {
-  assets,
   craneLib,
   pkgs,
 }:
@@ -15,8 +14,6 @@ let
     root = ../.;
   };
 
-  model = "${assets.model}/share/beankey/model/ggml-model-Q5_K_M.gguf";
-  inputNgram = "${assets.input-ngram}/share/beankey/input-ngram";
   daemonSource = filteredSource "beankey-daemon-source" [
     ".cargo"
     "Cargo.lock"
@@ -131,23 +128,19 @@ let
           fi
         done
       '';
-      preCheck = ''
-        export BEANKEY_TEST_MODEL='${model}'
-        export BEANKEY_TEST_INPUT_NGRAM='${inputNgram}'
-      '';
       # Mirror the CMake Daemon install rules so the executable keeps resolving
-      # its assets through current_exe().canonicalize()/../share/beankey. The
-      # large fixed model and input n-gram are symlinked to their own store paths
-      # so a Rust rebuild never recopies them into a new daemon output.
+      # its assets through current_exe().canonicalize()/../share/beankey. Only
+      # the repository assets are installed here; the Zenzai model and the typo
+      # correction n-gram are installed into the user's data directory by
+      # `beankey setup`, so this package must not bundle them.
       installPhase = ''
         runHook preInstall
         install -Dm755 "$postBuildInstallFromCargoBuildLogOut/bin/beankey-daemon" "$out/bin/beankey-daemon"
+        install -Dm755 "$postBuildInstallFromCargoBuildLogOut/bin/beankey" "$out/bin/beankey"
         mkdir -p "$out/share/beankey/dictionary"
         cp -a crates/converter/assets/dictionary/azookeyKanaKanji/Dictionary/. "$out/share/beankey/dictionary/"
         install -Dm644 crates/converter/assets/dictionary/azookeyEmoji/EmojiDictionary/emoji_all_E17.0.txt \
           "$out/share/beankey/emoji-dictionary.txt"
-        ln -s '${model}' "$out/share/beankey/model.gguf"
-        ln -s '${inputNgram}' "$out/share/beankey/input-ngram"
         mkdir -p "$out/share/beankey/hunspell-english" "$out/share/beankey/hunspell-greek"
         cp -a crates/converter/assets/dictionary/hunspellEnglish/. "$out/share/beankey/hunspell-english/"
         cp -a crates/converter/assets/dictionary/hunspellGreek/. "$out/share/beankey/hunspell-greek/"
@@ -214,8 +207,10 @@ let
       cmake --install build
       runtime="$out/Library/Input Methods/beanKey.app/Contents/Resources/beankey"
       install -Dm755 '${daemon}/bin/beankey-daemon' "$runtime/bin/beankey-daemon"
+      install -Dm755 '${daemon}/bin/beankey' "$runtime/bin/beankey"
+      install -Dm755 '${daemon}/bin/beankey' "$out/bin/beankey"
       mkdir -p "$runtime/share"
-      # Dereference the daemon's asset symlinks so the installed app bundle is
+      # Materialize the daemon's share tree so the installed app bundle stays
       # self-contained after being copied to ~/Library/Input Methods.
       cp -aL '${daemon}/share/beankey' "$runtime/share/beankey"
       mkdir -p "$runtime/share/licenses"

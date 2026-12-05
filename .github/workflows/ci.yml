@@ -41,3 +41,28 @@ jobs:
           skipPush: true
       - name: Check flake
         run: nix flake check --print-build-logs
+
+  real-model-tests:
+    name: Real model tests (x86_64-linux)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6.1.0
+        with:
+          submodules: recursive
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31.11.3
+      - name: Configure Cachix
+        uses: cachix/cachix-action@v17
+        with:
+          name: beankey
+          skipPush: true
+      - name: Download the fixed models with the packaged CLI
+        run: |
+          daemon=$(nix build .#daemon --no-link --print-out-paths)
+          "$daemon/bin/beankey" setup
+      - name: Run real-model tests
+        run: nix develop --command cargo test --workspace -- --ignored

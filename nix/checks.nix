@@ -9,17 +9,10 @@
 let
   packages = self.packages.${system};
 
-  # Both assets are fixed-output derivations: their store path is derived from
-  # the pinned output hash, so it is already identical on every system. Check
-  # that they stay fixed-output instead of evaluating nixpkgs for other systems.
-  assetsAreFixed = builtins.all (name: packages.${name}.outputHash != "") [
-    "model"
-    "input-ngram"
-  ];
-
-  # The daemon keeps the dictionary and tokenizer in its own output but points
-  # the large fixed model and input n-gram at their FOD store paths. The macOS
-  # bundle materializes both again; that is checked per frontend instead.
+  # The daemon ships the repository assets and the `beankey` CLI that downloads
+  # the fixed models into the user's data directory on demand. The models
+  # themselves must never be bundled, and the macOS bundle is checked per
+  # frontend below.
   runtime-assets = pkgs.runCommand "beankey-runtime-assets" { } ''
     for asset in dictionary hunspell-english hunspell-greek; do
       test -d '${packages.daemon}/share/beankey/'"$asset"
@@ -29,14 +22,10 @@ let
       test -s '${packages.daemon}/share/beankey/'"$asset"
       test ! -L '${packages.daemon}/share/beankey/'"$asset"
     done
-    test -L '${packages.daemon}/share/beankey/model.gguf'
-    test "$(readlink '${packages.daemon}/share/beankey/model.gguf')" = \
-      '${packages.model}/share/beankey/model/ggml-model-Q5_K_M.gguf'
-    test -s '${packages.daemon}/share/beankey/model.gguf'
-    test -L '${packages.daemon}/share/beankey/input-ngram'
-    test "$(readlink '${packages.daemon}/share/beankey/input-ngram')" = \
-      '${packages.input-ngram}/share/beankey/input-ngram'
-    test -d '${packages.daemon}/share/beankey/input-ngram'
+    test -x '${packages.daemon}/bin/beankey-daemon'
+    test -x '${packages.daemon}/bin/beankey'
+    test ! -e '${packages.daemon}/share/beankey/model.gguf'
+    test ! -e '${packages.daemon}/share/beankey/input-ngram'
     touch "$out"
   '';
 
@@ -64,8 +53,6 @@ let
     };
   };
 in
-assert pkgs.lib.assertMsg assetsAreFixed
-  "beanKey model and input-ngram assets must stay fixed-output derivations";
 {
   daemon = packages.daemon;
   inherit runtime-assets;
@@ -129,11 +116,14 @@ assert pkgs.lib.assertMsg assetsAreFixed
         test ! -e '${inputMethod}/share/beankey/config.toml'
         test ! -e '${inputMethod}/share/beankey/llama-backend'
         test -x '${runtime}/bin/beankey-daemon'
-        for asset in dictionary emoji-dictionary.txt model.gguf input-ngram tokenizer.json hunspell-english hunspell-greek; do
+        test -x '${runtime}/bin/beankey'
+        test -x '${inputMethod}/bin/beankey'
+        test ! -e '${runtime}/share/beankey/model.gguf'
+        test ! -e '${runtime}/share/beankey/input-ngram'
+        for asset in dictionary emoji-dictionary.txt tokenizer.json hunspell-english hunspell-greek; do
           test ! -L '${runtime}/share/beankey/'"$asset"
           test -e '${runtime}/share/beankey/'"$asset"
         done
-        cmp '${packages.daemon}/share/beankey/model.gguf' '${runtime}/share/beankey/model.gguf'
         bash -n '${inputMethod}/bin/beankey-install'
         if grep -aqE '/nix/store/[a-z0-9]{32}-beankey-config.toml' '${binary}'; then
           echo 'macOS frontend embeds a generated configuration store path' >&2

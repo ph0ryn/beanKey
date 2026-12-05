@@ -40,15 +40,7 @@ let
         personal_ngram = "/beankey-test/personal-ngram";
         alpha = 1.5;
       };
-      lm_typo = {
-        enabled = true;
-        ngram = {
-          prefix = "/beankey-test/typo-ngram";
-          tokenizer = "/beankey-test/tokenizer.json";
-          n = 5;
-          discount = 0.75;
-        };
-      };
+      lm_typo.enabled = true;
     };
   };
   disabled = evaluate { enable = false; };
@@ -112,15 +104,7 @@ pkgs.runCommand "beankey-home-module"
             "personal_ngram": "/beankey-test/personal-ngram",
             "alpha": 1.5,
         }},
-        "lm_typo": {
-            "enabled": True,
-            "ngram": {
-                "prefix": "/beankey-test/typo-ngram",
-                "tokenizer": "/beankey-test/tokenizer.json",
-                "n": 5,
-                "discount": 0.75,
-            },
-        },
+        "lm_typo": {"enabled": True},
     }, config
     with open(sys.argv[2], "rb") as source:
         assert tomllib.load(source) == {}

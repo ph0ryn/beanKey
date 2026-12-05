@@ -17,7 +17,7 @@ Linux と macOS の両方で共通の操作感と変換設定を利用できま�
 
 [GitHub Releases](https://github.com/ph0ryn/beanKey/releases) からプラットフォーム向けのアーカイブと `SHA256SUMS` を取得できます。
 
-- **Linux（Fcitx5、`x86_64` / `aarch64`）**: ディストリビューションのパッケージマネージャーで Fcitx5 を導入したうえで、`beankey-linux-x86_64.tar.gz`（または `beankey-linux-aarch64.tar.gz`）を展開してインストーラを実行します。
+- **Linux（Fcitx5、`x86_64` / `aarch64`）**: Ubuntu 26.04 を基準にビルドしており、Fcitx5 5.1.19 以上が必要です。Ubuntu 24.04 標準の Fcitx5 では動作しません。ディストリビューションのパッケージマネージャーで Fcitx5 を導入したうえで、`beankey-linux-x86_64.tar.gz`（または `beankey-linux-aarch64.tar.gz`）を展開してインストーラを実行します。
 
   ```sh
   tar -xzf beankey-linux-x86_64.tar.gz

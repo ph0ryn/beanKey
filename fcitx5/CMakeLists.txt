@@ -11,7 +11,7 @@ project(beankey-fcitx5 VERSION "${CMAKE_MATCH_1}" LANGUAGES CXX)
 include(GNUInstallDirs)
 include(CTest)
 
-find_package(Fcitx5Core 5.1.21 REQUIRED)
+find_package(Fcitx5Core 5.1.19 REQUIRED)
 find_package(Threads REQUIRED)
 add_subdirectory(../ipc ${CMAKE_CURRENT_BINARY_DIR}/ipc)
 

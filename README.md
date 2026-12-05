@@ -133,7 +133,7 @@ programs.beanKey = {
 };
 ```
 
-手書きの TOML で管理する場合は、Linux では `$XDG_CONFIG_HOME/beankey/config.toml`（未配置時は `/etc/beankey/config.toml`）、macOS では `~/Library/Application Support/beanKey/config.toml` に配置します。すべての設定項目と既定値は [設定リファレンス](docs/configuration.md) を参照してください。
+手書きの TOML で管理する場合は、Linux では `$XDG_CONFIG_HOME/beankey/config.toml`（未配置時は `/etc/beankey/config.toml`）、macOS では `~/.config/beankey/config.toml` に配置します。すべての設定項目と既定値は [設定リファレンス](docs/configuration.md) を参照してください。
 
 ## Troubleshooting
 

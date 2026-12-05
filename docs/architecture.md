@@ -94,7 +94,7 @@ Fcitx5 プロセスへロードするのは薄い C++20 アドオンだけです
 ### macOS 統合
 
 - macOS の app bundle（`beanKey.app`）は `Contents/Resources/beankey/` 配下に `bin/beankey-daemon` と `share/beankey/` の固定資産一式を同梱します。利用者設定はバンドルに含めません。
-- Home Manager module は `~/Library/Application Support/beanKey/config.toml` へ生成 TOML を配置し、activation で `beankey-install` を実行します。パッケージや設定の変更時には起動中の旧 `beanKey` / `beankey-daemon` プロセスを停止します。
+- Home Manager module は [macOS の設定パス](configuration.md#最小設定と配置) に生成 TOML を配置し、activation で `beankey-install` を実行します。パッケージや設定の変更時には起動中の旧 `beanKey` / `beankey-daemon` プロセスを停止します。
 - 単体インストーラ（`beankey-install`）は `~/Library/Input Methods/beanKey.app` へ実体をコピーしてアドホック署名し、公開 TIS API で入力ソースとして登録します。設定ファイルもリンクもない場合だけコメントのみの空設定ファイルを生成します。
 - Nix ビルドの単体インストールでは、外部動的ライブラリの GC 削除を防ぐため `~/Library/Application Support/beanKey/package` に間接 GC root を作成します。
 - 学習データは `~/Library/Application Support/beanKey/learning`、起動ログは `~/Library/Logs/beanKey/daemon.log` に保存します。

@@ -7,6 +7,7 @@
 }:
 let
   cfg = config.programs.beanKey;
+  macosConfigPath = ".config/beankey/config.toml";
   packages = self.packages.${pkgs.stdenv.hostPlatform.system};
   settings = import ./settings.nix {
     inherit
@@ -35,7 +36,7 @@ in
       (lib.mkIf pkgs.stdenv.hostPlatform.isDarwin {
         home.packages = [ packages.macos-input-method ];
         home.activation.beanKeyStandaloneConfig = lib.hm.dag.entryBefore [ "checkLinkTargets" ] ''
-          config_path="$HOME/Library/Application Support/beanKey/config.toml"
+          config_path="$HOME/${macosConfigPath}"
           if [[ -f "$config_path" && ! -L "$config_path" ]]; then
             marker=
             IFS= read -r marker < "$config_path" || true
@@ -51,7 +52,7 @@ in
             fi
           fi
         '';
-        home.file."Library/Application Support/beanKey/config.toml".source = settings.configFile;
+        home.file.${macosConfigPath}.source = settings.configFile;
         home.activation.beanKeyInputMethod = lib.hm.dag.entryAfter [ "linkGeneration" ] ''
           package_root="$HOME/Library/Application Support/beanKey/package"
           previous_package=
@@ -60,7 +61,7 @@ in
           fi
           previous_config=
           if [[ -v oldGenPath ]]; then
-            old_config="$oldGenPath/home-files/Library/Application Support/beanKey/config.toml"
+            old_config="$oldGenPath/home-files/${macosConfigPath}"
             if [[ -L "$old_config" ]]; then
               previous_config=$(readlink "$old_config")
             fi

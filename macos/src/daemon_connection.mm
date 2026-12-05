@@ -27,9 +27,9 @@ constexpr auto kStartupTimeout = std::chrono::seconds(30);
   NSTimeInterval _retryAfter;
   std::shared_ptr<PreparationCancellation> _cancellation;
 }
-+ (NSString *)configurationPathForSupport:(NSString *)support {
++ (NSString *)configurationPathForHome:(NSString *)home {
   NSString *configPath =
-      [support stringByAppendingPathComponent:@"config.toml"];
+      [home stringByAppendingPathComponent:@".config/beankey/config.toml"];
   BOOL isDirectory = NO;
   if (![[NSFileManager defaultManager] fileExistsAtPath:configPath
                                             isDirectory:&isDirectory] ||
@@ -51,18 +51,18 @@ constexpr auto kStartupTimeout = std::chrono::seconds(30);
   static BKDaemonConnection *connection;
   static dispatch_once_t once;
   dispatch_once(&once, ^{
-    NSString *runtime = [NSHomeDirectory()
+    NSString *home = NSHomeDirectory();
+    NSString *runtime = [home
         stringByAppendingPathComponent:@"Library/Caches/beanKey/runtime"];
-    NSString *support = [NSHomeDirectory()
-        stringByAppendingPathComponent:@"Library/Application Support/beanKey"];
-    NSString *learning = [support stringByAppendingPathComponent:@"learning"];
+    NSString *learning = [home stringByAppendingPathComponent:
+        @"Library/Application Support/beanKey/learning"];
     connection = [[self alloc]
         initWithSocketPath:
             [runtime stringByAppendingPathComponent:@"beankey/daemon.sock"]
                   launcher:^BOOL {
                     NSError *error = nil;
                     NSString *configPath = [BKDaemonConnection
-                        configurationPathForSupport:support];
+                        configurationPathForHome:home];
                     // A missing or unreadable configuration cannot be fixed by
                     // waiting for a daemon, so fail the launcher immediately.
                     if (!configPath)

@@ -63,13 +63,13 @@ let
     if isLinux then
       config.xdg.configFile."beankey/config.toml".source
     else
-      config.home.file."Library/Application Support/beanKey/config.toml".source;
+      config.home.file.".config/beankey/config.toml".source;
   configFile = configFileFor config;
 in
 assert builtins.all (value: value.assertion) config.assertions;
 assert builtins.all (value: value.assertion) disabled.config.assertions;
 assert !(disabled.config.xdg.configFile ? "beankey/config.toml");
-assert !(disabled.config.home.file ? "Library/Application Support/beanKey/config.toml");
+assert !(disabled.config.home.file ? ".config/beankey/config.toml");
 assert
   !isLinux
   || (

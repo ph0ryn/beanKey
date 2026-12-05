@@ -73,8 +73,11 @@ run_install() {
 printf '[conversion]\ntype_backslash = true\n' > "$root/settings.toml"
 for scenario in new existing symlink dangling; do
   home="$root/$scenario"
-  config="$home/Library/Application Support/beanKey/config.toml"
-  mkdir -p "$(dirname "$config")"
+  config="$home/.config/beankey/config.toml"
+  mkdir -p "$home"
+  if [[ "$scenario" != new ]]; then
+    mkdir -p "$(dirname "$config")"
+  fi
   cp "$root/settings.toml" "$home/settings.toml"
   case "$scenario" in
     existing) cp "$home/settings.toml" "$config" ;;

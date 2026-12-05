@@ -16,9 +16,11 @@ programs.beanKey.enable = true;
 | --- | --- |
 | NixOS module | `/etc/beankey/config.toml` |
 | Linux（Home Manager） | `$XDG_CONFIG_HOME/beankey/config.toml`（未指定・空・相対パスの場合は `$HOME/.config/beankey/config.toml`） |
-| macOS（Home Manager / 単体インストーラ） | `~/Library/Application Support/beanKey/config.toml` |
+| macOS（Home Manager / 単体インストーラ） | `~/.config/beankey/config.toml` |
 
 Linux のフロントエンドはユーザー設定（`$XDG_CONFIG_HOME/beankey/config.toml` または `$HOME/.config/beankey/config.toml`）を優先し、未配置の場合のみ `/etc/beankey/config.toml` を使用します。Nix で管理している設定は生成物を直接編集せず、`programs.beanKey.settings` を変更してください。
+
+macOS で旧バージョンの手書き設定を使っていた場合は、アップデート前に `~/Library/Application Support/beanKey/config.toml` を新しい配置先へ移してください。
 
 ## 設定例
 

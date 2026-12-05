@@ -1,13 +1,13 @@
 {
+  addon,
   cfg,
   lib,
-  packages,
 }:
 {
-  enable = true;
-  type = "fcitx5";
+  enable = lib.mkDefault true;
+  type = lib.mkDefault "fcitx5";
   fcitx5 = {
-    addons = [ packages.fcitx5-addon ];
+    addons = [ addon ];
     settings.addons = lib.optionalAttrs cfg.useBeanKeyTheme {
       classicui.globalSection = {
         Font = lib.mkDefault "Sans 13";

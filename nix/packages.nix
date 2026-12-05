@@ -6,22 +6,10 @@ let
 
   # Each derivation only sees the sources it actually compiles. Frontend edits
   # must not change the daemon source, otherwise Rust and llama.cpp rebuild.
-  filteredSource =
-    name: roots:
-    lib.cleanSourceWith {
-      inherit name;
-      src = ../.;
-      filter =
-        path: _:
-        let
-          relative = lib.removePrefix "${toString ../.}/" (toString path);
-        in
-        # Parent directories of allow-listed paths must stay traversable;
-        # cleanSourceWith prunes a directory whose filter returns false.
-        builtins.any (
-          root: relative == root || lib.hasPrefix "${root}/" relative || lib.hasPrefix "${relative}/" root
-        ) roots;
-    };
+  filteredSource = import ./source.nix {
+    inherit lib;
+    root = ../.;
+  };
 
   model = "${assets.model}/share/beankey/model/ggml-model-Q5_K_M.gguf";
   inputNgram = "${assets.input-ngram}/share/beankey/input-ngram";
@@ -65,16 +53,18 @@ let
       export BEANKEY_TEST_INPUT_NGRAM='${inputNgram}'
     '';
     # Mirror the CMake Daemon install rules so the executable keeps resolving
-    # its assets through current_exe().canonicalize()/../share/beankey.
+    # its assets through current_exe().canonicalize()/../share/beankey. The
+    # large fixed model and input n-gram are symlinked to their own store paths
+    # so a Rust rebuild never recopies them into a new daemon output.
     installPhase = ''
       runHook preInstall
       install -Dm755 '${daemonBinary}' "$out/bin/beankey-daemon"
-      mkdir -p "$out/share/beankey/dictionary" "$out/share/beankey/input-ngram"
+      mkdir -p "$out/share/beankey/dictionary"
       cp -a crates/converter/assets/dictionary/azookeyKanaKanji/Dictionary/. "$out/share/beankey/dictionary/"
       install -Dm644 crates/converter/assets/dictionary/azookeyEmoji/EmojiDictionary/emoji_all_E17.0.txt \
         "$out/share/beankey/emoji-dictionary.txt"
-      install -Dm644 '${model}' "$out/share/beankey/model.gguf"
-      cp -a '${inputNgram}/.' "$out/share/beankey/input-ngram/"
+      ln -s '${model}' "$out/share/beankey/model.gguf"
+      ln -s '${inputNgram}' "$out/share/beankey/input-ngram"
       mkdir -p "$out/share/beankey/hunspell-english" "$out/share/beankey/hunspell-greek"
       cp -a crates/converter/assets/dictionary/hunspellEnglish/. "$out/share/beankey/hunspell-english/"
       cp -a crates/converter/assets/dictionary/hunspellGreek/. "$out/share/beankey/hunspell-greek/"
@@ -92,57 +82,8 @@ let
     };
   };
 
-  fcitx5-addon = pkgs.stdenv.mkDerivation {
-    pname = "beankey-fcitx5-addon";
-    inherit version;
-    src = filteredSource "beankey-fcitx5-source" [
-      "Cargo.toml"
-      "LICENSE"
-      "ipc"
-      "fcitx5"
-    ];
-    nativeBuildInputs = [
-      pkgs.cmake
-      pkgs.ninja
-      pkgs.pkg-config
-      pkgs.protobuf
-    ];
-    buildInputs = [
-      pkgs.fcitx5
-      pkgs.protobuf
-    ];
-    configurePhase = ''
-      runHook preConfigure
-      cmake -S fcitx5 -B build -G Ninja \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_INSTALL_PREFIX="$out" \
-        -DCMAKE_INSTALL_LIBDIR=lib \
-        -DBEANKEY_DAEMON_PATH='${daemon}/bin/beankey-daemon' \
-        -DBEANKEY_CONFIG_PATH=/etc/beankey/config.toml
-      runHook postConfigure
-    '';
-    buildPhase = ''
-      runHook preBuild
-      cmake --build build --parallel "$NIX_BUILD_CORES"
-      runHook postBuild
-    '';
-    doCheck = true;
-    checkPhase = ''
-      runHook preCheck
-      ctest --test-dir build --output-on-failure
-      runHook postCheck
-    '';
-    installPhase = ''
-      runHook preInstall
-      cmake --install build
-      runHook postInstall
-    '';
-    meta = {
-      description = "beanKey Fcitx5 addon";
-      license = lib.licenses.mit;
-      mainProgram = "fcitx5-beankey";
-      platforms = lib.platforms.linux;
-    };
+  fcitx5-addon = import ./fcitx5-addon.nix {
+    inherit daemon pkgs;
   };
 
   macos-input-method = pkgs.stdenv.mkDerivation {
@@ -187,7 +128,9 @@ let
       runtime="$out/Library/Input Methods/beanKey.app/Contents/Resources/beankey"
       install -Dm755 '${daemon}/bin/beankey-daemon' "$runtime/bin/beankey-daemon"
       mkdir -p "$runtime/share"
-      cp -a '${daemon}/share/beankey' "$runtime/share/beankey"
+      # Dereference the daemon's asset symlinks so the installed app bundle is
+      # self-contained after being copied to ~/Library/Input Methods.
+      cp -aL '${daemon}/share/beankey' "$runtime/share/beankey"
       mkdir -p "$runtime/share/licenses"
       cp -a '${daemon}/share/licenses/beankey' "$runtime/share/licenses/beankey"
       sed "s|@BEANKEY_NIX_STORE@|${pkgs.nix}/bin/nix-store|g" macos/install.sh.in \

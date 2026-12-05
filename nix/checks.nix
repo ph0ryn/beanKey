@@ -17,17 +17,26 @@ let
     "input-ngram"
   ];
 
-  # The same runtime assets must exist as real files in packages.daemon on both
-  # Linux and macOS; only the bundle wrapping differs per frontend.
+  # The daemon keeps the dictionary and tokenizer in its own output but points
+  # the large fixed model and input n-gram at their FOD store paths. The macOS
+  # bundle materializes both again; that is checked per frontend instead.
   runtime-assets = pkgs.runCommand "beankey-runtime-assets" { } ''
-    for asset in dictionary input-ngram hunspell-english hunspell-greek; do
+    for asset in dictionary hunspell-english hunspell-greek; do
       test -d '${packages.daemon}/share/beankey/'"$asset"
       test ! -L '${packages.daemon}/share/beankey/'"$asset"
     done
-    for asset in emoji-dictionary.txt model.gguf tokenizer.json; do
+    for asset in emoji-dictionary.txt tokenizer.json; do
       test -s '${packages.daemon}/share/beankey/'"$asset"
       test ! -L '${packages.daemon}/share/beankey/'"$asset"
     done
+    test -L '${packages.daemon}/share/beankey/model.gguf'
+    test "$(readlink '${packages.daemon}/share/beankey/model.gguf')" = \
+      '${packages.model}/share/beankey/model/ggml-model-Q5_K_M.gguf'
+    test -s '${packages.daemon}/share/beankey/model.gguf'
+    test -L '${packages.daemon}/share/beankey/input-ngram'
+    test "$(readlink '${packages.daemon}/share/beankey/input-ngram')" = \
+      '${packages.input-ngram}/share/beankey/input-ngram'
+    test -d '${packages.daemon}/share/beankey/input-ngram'
     touch "$out"
   '';
 
@@ -150,8 +159,16 @@ assert pkgs.lib.assertMsg assetsAreFixed
         touch "$out"
       '';
   nixos-module =
+    let
+      # The module builds the addon with the NixOS package set, not with the
+      # flake's own nixpkgs.
+      addon = import ./fcitx5-addon.nix {
+        inherit pkgs;
+        daemon = packages.daemon;
+      };
+    in
     assert !(withoutTheme.environment.etc ? "xdg/fcitx5/conf/classicui.conf");
-    assert builtins.elem packages.fcitx5-addon enabled.i18n.inputMethod.fcitx5.addons;
+    assert builtins.elem addon enabled.i18n.inputMethod.fcitx5.addons;
     assert builtins.elem packages.daemon enabled.environment.systemPackages;
     assert !(enabled.systemd.services ? beanKey);
     assert !(enabled.systemd.sockets ? beanKey);
@@ -162,7 +179,7 @@ assert pkgs.lib.assertMsg assetsAreFixed
       ''
         classic_ui_config=${enabled.environment.etc."xdg/fcitx5/conf/classicui.conf".source}
         grep -Fx 'Theme=beanKey' "$classic_ui_config"
-        test -f ${packages.fcitx5-addon}/share/fcitx5/themes/beanKey/theme.conf
+        test -f ${addon}/share/fcitx5/themes/beanKey/theme.conf
         python - ${enabled.environment.etc."beankey/config.toml".source} ${
           withoutTheme.environment.etc."beankey/config.toml".source
         } <<'PY'

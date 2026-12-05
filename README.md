@@ -11,7 +11,7 @@ Linux と macOS の両方で共通の操作感と変換設定を利用できま�
 
 対応プラットフォームは `x86_64-linux`、`aarch64-linux`、`aarch64-darwin` です。実環境での動作確認済み構成は `x86_64-linux`（NixOS、Fcitx5、X11）です。`aarch64-darwin`（Apple Silicon macOS）ではパッケージビルド・自動テスト・AppKit 結合テストを確認しています。Wayland、`aarch64-linux`、Intel Mac、NixOS 以外の Linux ディストリビューションでは実環境未確認です。
 
-NixOS・macOS ともに、`beanKey.inputs.nixpkgs.follows` は指定しないでください。beanKey 自身が固定した nixpkgs を使い、依存関係と Cachix のビルド条件を維持します。
+`beanKey.inputs.nixpkgs.follows` を指定する必要はありません。デーモンは beanKey 自身が固定した nixpkgs でビルドした Cachix 配布物を使い、Fcitx5 アドオンは利用者の nixpkgs でビルドするため、利用者の Fcitx5 と C++20 ABI が一致します。`follows` を指定するとキャッシュ条件が変わり、ビルドが必要になる場合があります。
 
 ### Cachix (Optional)
 

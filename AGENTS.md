@@ -55,7 +55,7 @@
 - 英語・ギリシャ語補完は `spellbook` と固定した Hunspell 形式辞書を使い、Hunspell 本体へ依存しない。対話的な補完の遅延を抑えるため、n-gram 候補生成は無効にする。
 - Zenzai の対応モデルは `zenz-v3.2-small-gguf` の Q5_K_M のみとし、入力訂正の既定モデルには固定した n-gram（`input_n5_lm_v1`）と tokenizer を用いる。これらは package に同梱し、Zenzai モデルを差し替える設定や daemon 自身がダウンロードする仕組みは追加しない。
 - 辞書・モデル・n-gram・tokenizer は固定資産として管理する。生成済み辞書を直接 package し、辞書生成器や別形式への変換は含めない。更新時は互換性と license を確認する。
-- 直接配布する資産の取得元、固定 revision・hash、license、attribution、変更有無は [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) で管理し、必要な license 本文・notice を package へ添付する。Cargo 依存と同梱 llama.cpp を資産台帳へ重複登録しないが、静的 link した依存の license 本文・notice も配布する。
+- 直接配布する資産の取得元、固定 revision・hash、license、attribution、変更有無は [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) で管理し、必要な license 本文・notice を package へ添付する。同ファイルは静的 link した `llama-cpp-sys-2`・同梱 llama.cpp・`rsmarisa` など Cargo 経由で組み込む依存の license 本文・notice の配布先も兼ねる。Cargo 依存の一覧や資産の由来は重複登録しないが、静的 link した依存の license 本文・notice は省略しない。
 
 ## 設定と OS 統合
 

@@ -42,7 +42,13 @@ cleanup() {
     if [[ "$gc_root_changed" == true ]]; then
       rm -f -- "$package_root"
       if [[ -n "$previous_gc_root" ]]; then
-        ln -s -- "$previous_gc_root" "$package_root"
+        if [[ -n "$nix_store" && -x "$nix_store" ]]; then
+          # Re-register the old package as an indirect GC root instead of
+          # leaving a dangling symlink.
+          "$nix_store" --realise "$previous_gc_root" --add-root "$package_root" --indirect >/dev/null
+        else
+          ln -s -- "$previous_gc_root" "$package_root"
+        fi
       fi
     fi
   fi

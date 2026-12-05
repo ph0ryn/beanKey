@@ -54,6 +54,10 @@ let
   disabled = evaluate { enable = false; };
   defaults = evaluate { enable = true; };
   config = enabled.config;
+  fcitx5-addon = import ./fcitx5-addon.nix {
+    inherit pkgs;
+    daemon = packages.daemon;
+  };
   configFileFor =
     config:
     if isLinux then
@@ -71,7 +75,7 @@ assert
   || (
     config.i18n.inputMethod.enable
     && config.i18n.inputMethod.type == "fcitx5"
-    && builtins.elem packages.fcitx5-addon config.i18n.inputMethod.fcitx5.addons
+    && builtins.elem fcitx5-addon config.i18n.inputMethod.fcitx5.addons
     && !(config.home.activation ? beanKeyInputMethod)
     && !(disabled.config.systemd.user.services ? fcitx5-daemon)
   );

@@ -84,4 +84,4 @@ beanKey は次の固定版リポジトリを設計・動作の参照基準とし
 - 資産台帳・ライセンス情報: [THIRD_PARTY_NOTICES.txt](../THIRD_PARTY_NOTICES.txt)
 - 辞書 submodule の固定: [.gitmodules](../.gitmodules)
 - モデル・n-gram の取得定義: [nix/assets.nix](../nix/assets.nix)
-- ハッシュ検証と共通インストールルール: [CMakeLists.txt](../CMakeLists.txt)
+- ハッシュ検証とインストール配置: [CMakeLists.txt](../CMakeLists.txt)（ローカルビルド）、[nix/packages.nix](../nix/packages.nix)（Nix パッケージ）

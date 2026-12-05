@@ -1,11 +1,12 @@
 beanKey THIRD-PARTY NOTICES
 ==========================
 
-This file preserves the third-party attribution and license texts for the
-components documented below. It covers the directly packaged dictionary,
-emoji dictionary, English and Greek Hunspell dictionaries, GGUF and input
-n-gram models and tokenizer data, plus llama-cpp-sys-2, its bundled llama.cpp
-and rsmarisa.
+This file serves two purposes. It records the third-party attribution and
+license evidence for the directly packaged dictionary, emoji dictionary,
+English and Greek Hunspell dictionaries, GGUF and input n-gram models and
+tokenizer data. It is also the distribution point for the license texts and
+notices of the statically linked llama-cpp-sys-2, its bundled llama.cpp and
+rsmarisa.
 It is not an inventory of all Cargo dependencies
 or system packages. beanKey's own license
 is provided separately in LICENSE.

@@ -1,13 +1,21 @@
 {
   cfg,
+  daemon,
   lib,
   pkgs,
 }:
 let
   toml = pkgs.formats.toml { };
+  generatedConfig = toml.generate "beankey-settings.toml" cfg.settings;
+  # Validate with the same daemon that consumes the file so schema changes fail
+  # the build (and therefore `switch`) instead of surfacing at session start.
+  configFile = pkgs.runCommand "beankey-config.toml" { } ''
+    ${daemon}/bin/beankey-daemon --check-config ${generatedConfig}
+    install -Dm644 ${generatedConfig} $out
+  '';
 in
 {
-  configFile = toml.generate "beankey-config.toml" cfg.settings;
+  inherit configFile;
   options = {
     enable = lib.mkEnableOption "beanKey kana-kanji conversion";
 

@@ -80,12 +80,13 @@ Fcitx5 プロセスへロードするのは薄い C++20 アドオンだけです
 ### 設定の所有権と生成
 
 - 設定の既定値と検証は [crates/daemon/src/config.rs](../crates/daemon/src/config.rs) が所有します。
-- NixOS と Home Manager は共通の [nix/settings.nix](../nix/settings.nix) で `programs.beanKey.settings` をそのまま TOML へ書き出します。未指定の項目は出力せず、導入用 option（`enable`, `useBeanKeyTheme`）は TOML に含めません。
+- NixOS と Home Manager は共通の [nix/settings.nix](../nix/settings.nix) で `programs.beanKey.settings` をそのまま TOML へ書き出します。未指定の項目は出力せず、導入用 option（`enable`, `useBeanKeyTheme`）は TOML に含めません。生成した TOML はビルド時に `beankey-daemon --check-config` で検証するため、スキーマに合わない設定は `switch` の時点で失敗します。
 - 固定資産はデーモン実行ファイルの正規化パスから `../share/beankey` を解決して読み込みます。runtime root と学習ディレクトリはフロントエンドが起動引数（`beankey-daemon --config PATH --runtime-root PATH --learning-directory PATH`）でデーモンへ渡します。
 
 ### Linux 統合
 
 - Fcitx5 アドオンとデーモンは別パッケージとしてビルドされ、アドオンへ固定されたデーモン実行ファイルパスから直接起動します。
+- アドオンは利用者の nixpkgs でビルドし、利用者の Fcitx5 本体と同じ C++20 ABI を使います。デーモンは flake 固定の nixpkgs でビルドした Cachix 配布物を使うため、`nixpkgs.follows` は必須ではありません。
 - NixOS module は `/etc/beankey/config.toml`、Linux 用 Home Manager module は `xdg.configHome` 配下の `beankey/config.toml` へ設定を配置します。Fcitx5 の導入とテーマ設定は [nix/fcitx5.nix](../nix/fcitx5.nix) を共有します。
 - アドオンは `$XDG_CONFIG_HOME/beankey/config.toml`（未指定・空・相対パスの場合は `$HOME/.config/beankey/config.toml`）を優先し、未配置の場合だけ `/etc/beankey/config.toml` を使用します。利用者設定をアドオンパッケージへ埋め込みません。
 - 学習データなどの可変状態は XDG state directory に置き、Nix store 上の不変資産と分離します。
@@ -100,7 +101,8 @@ Fcitx5 プロセスへロードするのは薄い C++20 アドオンだけです
 
 ## ビルドと配布資産
 
-- ルートの [CMakeLists.txt](../CMakeLists.txt) と [nix/packages.nix](../nix/packages.nix) は共通のインストールルールを使い、ローカルビルドと Nix パッケージで同じ配置構成を生成します。
+- ルートの [CMakeLists.txt](../CMakeLists.txt) はローカルビルド向けのインストールルールを定義し、[nix/packages.nix](../nix/packages.nix) は同じ `share/beankey` の配置構成を Nix パッケージとして生成します。
+- Linux のデーモンは巨大な `model.gguf` と `input-ngram` を固定資産の store path への symlink として配置し、Rust の再ビルドで資産を再コピーしません。macOS の app bundle は `cp -aL` で実体を同梱し、`~/Library/Input Methods/beanKey.app` へコピーした後も自己完結するようにします。
 - `share/beankey` には次の固定資産を同梱します。
   - 日本語辞書（`dictionary`）と絵文字辞書（`emoji-dictionary.txt`）— Git submodule で固定
   - 固定 GGUF モデル（`model.gguf`）— `nix/assets.nix` で取得・ハッシュ検証
@@ -108,5 +110,5 @@ Fcitx5 プロセスへロードするのは薄い C++20 アドオンだけです
   - 入力訂正用 tokenizer（`tokenizer.json`）— リポジトリ内固定コピー
   - 英語・ギリシャ語の Hunspell 形式辞書（`hunspell-english`, `hunspell-greek`）— リポジトリ内固定コピー
 - llama.cpp は固定バージョンの Cargo 依存 `llama-cpp-sys-2` から静的ビルドします。CPU バックエンドを基本とし、macOS では Metal も有効にします。システムライブラリや外部 backend directory への切り替え経路は持ちません。
-- 英語・ギリシャ語補完には Cargo 依存の `spellbook` を使い、affix ファイルの `SET` に従って UTF-8 へデコードした上で専用ワーカーから prefix 一致候補を返します。辞書の欠損・不正なエンコーディング・デコード失敗・パース失敗時はロードを失敗させます。
+- 英語・ギリシャ語補完には Cargo 依存の `spellbook` を使い、affix ファイルの `SET` に従って UTF-8 へデコードした上で、呼び出し元と同じスレッドで同期的に prefix 一致候補を返します。辞書の欠損・不正なエンコーディング・デコード失敗・パース失敗時はロードを失敗させます。
 - 製品のビルド・実行に Swift は使用しません。直接配布資産と静的リンク依存のライセンス本文・notice はパッケージへ同梱します。

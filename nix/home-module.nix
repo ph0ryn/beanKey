@@ -14,6 +14,7 @@ let
       lib
       pkgs
       ;
+    daemon = packages.daemon;
   };
 in
 {
@@ -22,7 +23,11 @@ in
     lib.mkMerge [
       (lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
         i18n.inputMethod = import ./fcitx5.nix {
-          inherit cfg lib packages;
+          inherit cfg lib;
+          addon = import ./fcitx5-addon.nix {
+            inherit pkgs;
+            daemon = packages.daemon;
+          };
         };
         home.packages = [ packages.daemon ];
         xdg.configFile."beankey/config.toml".source = settings.configFile;

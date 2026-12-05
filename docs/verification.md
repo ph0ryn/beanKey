@@ -19,8 +19,9 @@
 | 共有 IPC（`ipc`） | `beankey-client` | Unix domain socket 上の length-delimited Protobuf 送受信、応答 ID 検証、切断・タイムアウト時のエラー処理が通ること。 |
 | Fcitx5 フロントエンド（`fcitx5`） | `beankey-key-event`, `beankey-engine`, `beankey-startup` | キー正規化（修飾キー含む）、セッション管理、候補・訂正一覧表示、共有接続喪失時のセッション無効化、デーモン自動起動が通ること。 |
 | macOS フロントエンド（`macos`） | `beankey-macos-icon`, `beankey-macos-input`, `beankey-macos-config`, `beankey-macos-install`, `beankey-macos-menu` | キー正規化、設定パス解決、インストーラの既存設定保護と署名・配置、メニュー操作、バンドル資産構成が通ること。 |
+| macOS セッション（`macos`） | `beankey-macos-session-headless`（WindowServer 不要） | モックした `IMKTextInput` を介して、marked text、候補選択、確定、通信失敗時の復旧、実デーモン接続が通ること。 |
 | macOS AppKit 結合（`macos`） | `beankey-macos-session`（デスクトップセッション限定） | WindowServer が利用可能な環境で、marked text、候補選択、確定、通信失敗時の復旧、実デーモン接続が通ること。 |
-| Nix パッケージとモジュール（`nix/checks.nix`） | `daemon-bundled-llama`, `macos-config-separation`, `nixos-module`, `home-module`、全プラットフォーム間の固定モデル・n-gram store path 一致アサーション | 外部 llama/ggml 動的ライブラリや外部パッケージへ依存していないこと、macOS バンドルへ利用者設定が埋め込まれずランタイム資産が同梱されていること、NixOS / Home Manager の TOML 生成とモジュール構成が仕様どおりであること。 |
+| Nix パッケージとモジュール（`nix/checks.nix`） | `daemon-bundled-llama`, `runtime-assets`, `macos-config-separation`, `nixos-module`, `home-module`、固定モデル・n-gram が fixed-output derivation であることのアサーション | 外部 llama/ggml 動的ライブラリや外部パッケージへ依存していないこと、Linux デーモンの資産 symlink と macOS バンドルの資産実体化、macOS バンドルへ利用者設定が埋め込まれずランタイム資産が同梱されていること、NixOS / Home Manager の TOML 生成とモジュール構成が仕様どおりであること。 |
 
 ## 対応環境と検証範囲
 

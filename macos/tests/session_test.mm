@@ -541,16 +541,16 @@ static void fakeDaemonTest() {
             "typo rows show converted text and its reading");
   }
   require(![session handleEvent:key(kVK_PageDown, @"") client:client] &&
-              [panel candidateForDigit:0] == 0,
+              [panel displayedCandidateAtRow:0] == 0,
           "PageDown remains passthrough, not a new paging binding");
   down(9);
-  require([panel candidateForDigit:8] == 9,
+  require([panel displayedCandidateAtRow:8] == 9,
           "tenth correction is visible beyond the initial window");
   require([session handleEvent:key(kVK_Space, @" ") client:client] &&
-              [panel candidateForDigit:8] == 10,
+              [panel displayedCandidateAtRow:8] == 10,
           "Space advances the daemon-owned selection");
   down(2);
-  require([panel candidateForDigit:8] == 11,
+  require([panel displayedCandidateAtRow:8] == 11,
           "forward navigation clamps at the last correction");
   require([session handleEvent:key(kVK_UpArrow, @"") client:client],
           "Up moves the daemon-owned selection backward");
@@ -563,7 +563,7 @@ static void fakeDaemonTest() {
   down(9);
   row = (NSButton *)panel.contentView.subviews.lastObject;
   [row performClick:nil];
-  require([view.string hasSuffix:@"候補9"] && ![panel candidateForDigit:0],
+  require([view.string hasSuffix:@"候補9"] && ![panel displayedCandidateAtRow:0],
           "clicking a shifted window sends absolute correction index nine");
 
   compose();
@@ -584,14 +584,14 @@ static void fakeDaemonTest() {
   requestTypos();
   down(9);
   require([session handleEvent:key(kVK_Escape, @"\033") client:client] &&
-              [panel candidateForDigit:0] == 0,
+              [panel displayedCandidateAtRow:0] == 0,
           "Escape restores the normal candidate window");
 
   compose();
   requestTypos();
   down(9);
   require([session handleEvent:key(kVK_ANSI_B, @"b") client:client] &&
-              [panel candidateForDigit:0] == 0,
+              [panel displayedCandidateAtRow:0] == 0,
           "ordinary input restores a normal, unshifted candidate window");
   require([session handleEvent:key(kVK_ANSI_1, @"1") client:client],
           "normal digit selection after ordinary input");
@@ -600,7 +600,7 @@ static void fakeDaemonTest() {
   requestTypos();
   down(9);
   panel.requestTypoCorrections(); // empty refresh
-  require([panel candidateForDigit:0] == 0,
+  require([panel displayedCandidateAtRow:0] == 0,
           "empty response discards stale corrections and restores normal rows");
   require([session handleEvent:key(kVK_ANSI_1, @"1") client:client],
           "normal digit selection after an empty typo response");
@@ -609,7 +609,7 @@ static void fakeDaemonTest() {
   requestTypos();
   down(9);
   [session activate];
-  require(![panel candidateForDigit:0] && !panel.visible,
+  require(![panel displayedCandidateAtRow:0] && !panel.visible,
           "activation reset discards the visible typo window");
   down(1); // the daemon still owns the mode and applies this Down once
   require([session handleEvent:key(kVK_Escape, @"\033") client:client],
@@ -666,7 +666,7 @@ static void fakeDaemonTest() {
   require([view.string isEqualToString:@"仮名😀仮名😀"] && !view.hasMarkedText,
           "failure only clears the active marked text");
   require(!connection.ready, "mismatched response disconnects transport");
-  require(![panel candidateForDigit:0] && !panel.visible,
+  require(![panel displayedCandidateAtRow:0] && !panel.visible,
           "transport failure discards the candidate rows");
   [session deactivate:client];
   server.join();
@@ -852,7 +852,9 @@ static void candidateAnnotationTest() {
   second->set_index(1);
   second->set_is_regular(true);
   BKCandidatePanel *panel = [[BKCandidatePanel alloc] init];
-  [panel showState:state client:(id<IMKTextInput>)view];
+  beankey::macos::CandidateWindow window;
+  window.update(state);
+  [panel showState:state window:window client:(id<IMKTextInput>)view];
   NSButton *unselectedRow = (NSButton *)panel.contentView.subviews[0];
   NSTextField *unselectedCandidate = (NSTextField *)unselectedRow.subviews[1];
   NSTextField *unselectedAnnotation = (NSTextField *)unselectedRow.subviews[2];
@@ -893,17 +895,19 @@ static void candidateTypoWindowTest() {
       [[BKTestTextView alloc] initWithFrame:NSMakeRect(0, 0, 500, 300)];
   id<IMKTextInput> client = (id<IMKTextInput>)view;
   BKCandidatePanel *panel = [[BKCandidatePanel alloc] init];
+  beankey::macos::CandidateWindow window;
   for (const int count : {0, 1, 5, 9, 10, 12}) {
     auto state = typoState(count, 0);
-    [panel showState:state client:client];
+    window.update(state);
+    [panel showState:state window:window client:client];
     for (NSUInteger digit = 0; digit < 9; ++digit) {
-      const auto index = [panel candidateForDigit:digit];
+      const auto index = [panel displayedCandidateAtRow:digit];
       if (digit < static_cast<NSUInteger>(count))
         require(index == digit, "initial typo digits match visible rows");
       else
         require(!index, "no digit mapping past the visible typo rows");
     }
-    require(![panel candidateForDigit:9], "only nine numbered rows are visible");
+    require(![panel displayedCandidateAtRow:9], "only nine numbered rows are visible");
     if (!count) {
       require(!panel.visible, "empty typo state is not displayed");
       continue;
@@ -920,16 +924,19 @@ static void candidateTypoWindowTest() {
     require([row menuForEvent:rightMouseDownEvent()] == nil,
             "typo rows must not offer candidate actions");
     auto shifted = typoState(count, count - 1);
-    [panel showState:shifted client:client];
-    require([panel candidateForDigit:std::min(count - 1, 8)] == count - 1,
+    window.update(shifted);
+    [panel showState:shifted window:window client:client];
+    require([panel displayedCandidateAtRow:std::min(count - 1, 8)] == count - 1,
             "typo window reveals the selected correction");
+    window = {};
     [panel reset];
-    require(![panel candidateForDigit:0] && !panel.visible,
+    require(![panel displayedCandidateAtRow:0] && !panel.visible,
             "reset discards the typo rows and digit mappings");
   }
 
   auto state = typoState(12, 0);
-  [panel showState:state client:client];
+  window.update(state);
+  [panel showState:state window:window client:client];
   beankey::v2::StateResponse normal;
   normal.set_candidate_window(beankey::v2::CANDIDATE_WINDOW_SELECTING);
   normal.set_selected_candidate(0);
@@ -939,8 +946,9 @@ static void candidateTypoWindowTest() {
   candidate->set_text("通常候補");
   candidate->set_index(42);
   candidate->set_is_regular(true);
-  [panel showState:normal client:client];
-  require([panel candidateForDigit:0] == 42,
+  window.update(normal);
+  [panel showState:normal window:window client:client];
+  require([panel displayedCandidateAtRow:0] == 42,
           "normal response replaces the typo rows and window origin");
   NSButton *normalRow = (NSButton *)panel.contentView.subviews.firstObject;
   NSMenu *normalMenu = [normalRow menuForEvent:rightMouseDownEvent()];

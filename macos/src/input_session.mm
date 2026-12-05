@@ -14,12 +14,18 @@ using namespace beankey;
   uint64_t _nextRequest;
   NSUInteger _generation;
   v2::StateResponse _state;
+  macos::CandidateWindow _candidateWindow;
 }
 - (instancetype)initWithConnection:(BKDaemonConnection *)connection {
+  return [self initWithConnection:connection
+                   candidatePanel:[[BKCandidatePanel alloc] init]];
+}
+- (instancetype)initWithConnection:(BKDaemonConnection *)connection
+                    candidatePanel:(BKCandidatePanel *)panel {
   self = [super init];
   if (self) {
     _connection = connection;
-    _panel = [[BKCandidatePanel alloc] init];
+    _panel = panel;
     __weak BKInputSession *weakSelf = self;
     _panel.selectCandidate = ^(uint32_t index) {
       [weakSelf selectCandidate:index];
@@ -34,6 +40,7 @@ using namespace beankey;
   return self;
 }
 - (void)activate {
+  _candidateWindow = {};
   [_panel reset];
   [_connection prepare];
 }
@@ -55,6 +62,7 @@ using namespace beankey;
   }
   _state.Clear();
   _sessionId.clear();
+  _candidateWindow = {};
   [_panel reset];
 }
 - (void)fail {
@@ -84,7 +92,8 @@ using namespace beankey;
   if (!macos::applyText(state, _textClient, !_state.preedit().empty()))
     return NO;
   _state = state;
-  [_panel showState:_state client:_textClient];
+  _candidateWindow.update(_state);
+  [_panel showState:_state window:_candidateWindow client:_textClient];
   return YES;
 }
 - (BOOL)start {
@@ -205,8 +214,8 @@ using namespace beankey;
   NSString *text = event.characters;
   if (!(event.modifierFlags & forbidden) && text.length == 1 &&
       [text characterAtIndex:0] >= '1' && [text characterAtIndex:0] <= '9') {
-    const auto index =
-        [_panel candidateForDigit:[text characterAtIndex:0] - '1'];
+    const auto index = _candidateWindow.candidateForDigit(
+        _state, [text characterAtIndex:0] - '1');
     if (index)
       return [self selectCandidate:*index];
   }

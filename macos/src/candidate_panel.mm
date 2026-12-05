@@ -59,10 +59,43 @@ static CGFloat labelWidth(NSString *text, NSFont *font) {
 }
 @end
 
+namespace beankey::macos {
+
+void CandidateWindow::update(const v2::StateResponse &state) {
+  constexpr int numberedRows = 9;
+  selecting_ = state.candidate_window() == v2::CANDIDATE_WINDOW_SELECTING ||
+               state.candidate_window() == v2::CANDIDATE_WINDOW_TYPO_CORRECTION;
+  const int count = state.candidates_size();
+  const int selected = state.selected_candidate();
+  if (!selecting_ || count == 0) {
+    start_ = 0;
+  } else if (selected >= 0) {
+    if (selected < start_)
+      start_ = selected;
+    else if (selected - start_ >= numberedRows)
+      start_ = selected - numberedRows + 1;
+    start_ = std::min(start_, count - 1);
+  } else if (start_ >= count) {
+    // The previous window no longer fits a list that shrank without a selection.
+    start_ = 0;
+  }
+  end_ = state.candidate_window() == v2::CANDIDATE_WINDOW_HIDDEN
+             ? start_
+             : start_ + std::min(count - start_, selecting_ ? numberedRows : 1);
+}
+
+std::optional<uint32_t>
+CandidateWindow::candidateForDigit(const v2::StateResponse &state,
+                                   unsigned digit) const {
+  if (!selecting_ || digit >= static_cast<unsigned>(end_ - start_))
+    return std::nullopt;
+  return state.candidates(start_ + static_cast<int>(digit)).index();
+}
+
+} // namespace beankey::macos
+
 @implementation BKCandidatePanel {
   std::vector<uint32_t> _indices;
-  int _windowStart;
-  BOOL _selecting;
 }
 - (instancetype)init {
   self = [super initWithContentRect:NSZeroRect
@@ -89,26 +122,25 @@ static CGFloat labelWidth(NSString *text, NSFont *font) {
 - (BOOL)canBecomeMainWindow {
   return NO;
 }
-- (std::optional<uint32_t>)candidateForDigit:(NSUInteger)digit {
-  if (!_selecting || digit >= _indices.size())
-    return std::nullopt;
-  return _indices[digit];
-}
 - (void)reset {
   _indices.clear();
-  _windowStart = 0;
-  _selecting = NO;
   [self orderOut:nil];
 }
+- (std::optional<uint32_t>)displayedCandidateAtRow:(NSUInteger)row {
+  if (row >= _indices.size())
+    return std::nullopt;
+  return _indices[row];
+}
 - (void)choose:(NSButton *)sender {
-  const auto index = static_cast<size_t>(sender.tag);
-  if (self.selectCandidate && index < _indices.size())
-    self.selectCandidate(_indices[index]);
+  const auto index = [self displayedCandidateAtRow:sender.tag];
+  if (self.selectCandidate && index)
+    self.selectCandidate(*index);
 }
 - (void)displayRows:(NSArray<NSString *> *)rows
         annotations:(NSArray<NSString *> *)annotations
             regular:(NSArray<NSNumber *> *)regular
            selected:(NSInteger)selected
+          selecting:(BOOL)selecting
          prediction:(NSString *)prediction
              client:(id<IMKTextInput>)client
            learning:(BOOL)learning
@@ -199,7 +231,7 @@ static CGFloat labelWidth(NSString *text, NSFont *font) {
                        labelWidth(annotations[index], (NSFont *)font))
             : 0;
     const NSArray *texts = @[
-      _selecting ? [NSString stringWithFormat:@"%lu", (unsigned long)index + 1]
+      selecting ? [NSString stringWithFormat:@"%lu", (unsigned long)index + 1]
                  : @"",
       rows[index], annotations[index]
     ];
@@ -244,45 +276,20 @@ static CGFloat labelWidth(NSString *text, NSFont *font) {
       std::max<NSInteger>(NSPopUpMenuWindowLevel, [client windowLevel] + 1);
   [self orderFrontRegardless];
 }
-- (void)revealSelection:(int)selected {
-  if (selected < _windowStart)
-    _windowStart = selected;
-  else if (selected >= _windowStart + 9)
-    _windowStart = selected - 8;
-}
 - (void)showState:(const beankey::v2::StateResponse &)state
+           window:(const beankey::macos::CandidateWindow &)window
            client:(id<IMKTextInput>)client {
   using namespace beankey;
-  const bool selecting =
-      state.candidate_window() == v2::CANDIDATE_WINDOW_SELECTING ||
-      state.candidate_window() == v2::CANDIDATE_WINDOW_TYPO_CORRECTION;
-  _selecting = selecting;
-  const int candidateCount = state.candidates_size();
-  if (!_selecting || candidateCount == 0) {
-    _windowStart = 0;
-  } else if (state.selected_candidate() >= 0) {
-    [self revealSelection:state.selected_candidate()];
-    // The daemon may shrink the list while the window is retained, so the
-    // first row must stay inside the current candidate count.
-    _windowStart = std::clamp(_windowStart, 0, candidateCount - 1);
-  } else if (_windowStart >= candidateCount) {
-    // Without a selection, keeping an out-of-range start would hide every row.
-    _windowStart = 0;
-  }
   _indices.clear();
   NSMutableArray *rows = [NSMutableArray array];
   NSMutableArray *annotations = [NSMutableArray array];
   NSMutableArray<NSNumber *> *regular = [NSMutableArray array];
-  if (state.candidate_window() != v2::CANDIDATE_WINDOW_HIDDEN) {
-    const int end =
-        std::min(state.candidates_size(), _windowStart + (_selecting ? 9 : 1));
-    for (int i = _windowStart; i < end; ++i) {
-      const auto &candidate = state.candidates(i);
-      [rows addObject:macos::string(candidate.text()) ?: @""];
-      [annotations addObject:macos::string(candidate.annotation()) ?: @""];
-      [regular addObject:@(candidate.is_regular())];
-      _indices.push_back(candidate.index());
-    }
+  for (int i = window.begin(); i < window.end(); ++i) {
+    const auto &candidate = state.candidates(i);
+    [rows addObject:macos::string(candidate.text()) ?: @""];
+    [annotations addObject:macos::string(candidate.annotation()) ?: @""];
+    [regular addObject:@(candidate.is_regular())];
+    _indices.push_back(candidate.index());
   }
   NSString *prediction =
       state.has_prediction()
@@ -294,7 +301,8 @@ static CGFloat labelWidth(NSString *text, NSFont *font) {
   [self displayRows:rows
         annotations:annotations
             regular:regular
-           selected:state.selected_candidate() - _windowStart
+           selected:state.selected_candidate() - window.begin()
+          selecting:window.selecting()
          prediction:prediction
              client:client
            learning:state.learning_writable()

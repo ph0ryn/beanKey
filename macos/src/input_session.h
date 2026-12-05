@@ -2,8 +2,13 @@
 #include "daemon_connection.h"
 #import <InputMethodKit/InputMethodKit.h>
 
+@class BKCandidatePanel;
+
 @interface BKInputSession : NSObject
 - (instancetype)initWithConnection:(BKDaemonConnection *)connection;
+// A nil panel keeps candidate selection available without a WindowServer.
+- (instancetype)initWithConnection:(BKDaemonConnection *)connection
+                    candidatePanel:(BKCandidatePanel *)panel;
 - (void)activate;
 - (BOOL)handleEvent:(NSEvent *)event client:(id<IMKTextInput>)client;
 - (BOOL)selectCandidate:(uint32_t)index;

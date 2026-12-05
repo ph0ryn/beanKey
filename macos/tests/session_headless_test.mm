@@ -25,8 +25,8 @@ static void require(bool value, const char *message) {
   }
 }
 
-// A headless IMK client. NSTextView and NSApplication are deliberately avoided
-// so this test can run without a WindowServer.
+// The text client and sessions run without a WindowServer: no NSTextView,
+// NSApplication, or candidate panel is created.
 @interface BKHeadlessTextClient : NSObject <IMKTextInput>
 @property(nonatomic, copy) NSString *documentText;
 @property(nonatomic) NSRange selection;
@@ -360,7 +360,7 @@ static void sessionTest() {
                                             }];
   waitReady(connection);
   BKInputSession *session =
-      [[BKInputSession alloc] initWithConnection:connection];
+      [[BKInputSession alloc] initWithConnection:connection candidatePanel:nil];
   BKHeadlessTextClient *client = [[BKHeadlessTextClient alloc] init];
   client.documentText = @"前😀後";
   client.selection = NSMakeRange(4, 0);
@@ -493,9 +493,9 @@ static void sharedConnectionIsolationTest() {
                                             }];
   waitReady(connection);
   BKInputSession *first =
-      [[BKInputSession alloc] initWithConnection:connection];
+      [[BKInputSession alloc] initWithConnection:connection candidatePanel:nil];
   BKInputSession *second =
-      [[BKInputSession alloc] initWithConnection:connection];
+      [[BKInputSession alloc] initWithConnection:connection candidatePanel:nil];
   BKHeadlessTextClient *firstClient = [[BKHeadlessTextClient alloc] init];
   BKHeadlessTextClient *secondClient = [[BKHeadlessTextClient alloc] init];
   require([first handleEvent:key(kVK_ANSI_A, @"a")
@@ -590,7 +590,7 @@ static void displayFailureEndsSessionTest() {
                                             }];
   waitReady(connection);
   BKInputSession *session =
-      [[BKInputSession alloc] initWithConnection:connection];
+      [[BKInputSession alloc] initWithConnection:connection candidatePanel:nil];
   BKHeadlessTextClient *client = [[BKHeadlessTextClient alloc] init];
   client.documentText = @"";
   client.selection = NSMakeRange(0, 0);
@@ -655,7 +655,7 @@ static void learningMenuTest() {
                                             }];
   waitReady(connection);
   BKInputSession *session =
-      [[BKInputSession alloc] initWithConnection:connection];
+      [[BKInputSession alloc] initWithConnection:connection candidatePanel:nil];
   [session refreshLearningAvailability];
   require(session.learningAvailable,
           "learning availability is known before the first key");
@@ -722,7 +722,7 @@ static void candidateGuardTest() {
                                             }];
   waitReady(connection);
   BKInputSession *session =
-      [[BKInputSession alloc] initWithConnection:connection];
+      [[BKInputSession alloc] initWithConnection:connection candidatePanel:nil];
   BKHeadlessTextClient *client = [[BKHeadlessTextClient alloc] init];
   require([session handleEvent:key(kVK_ANSI_A, @"a") client:client],
           "candidate guard input");
@@ -771,10 +771,7 @@ static void candidateGuardTest() {
 // A retained candidate window must stay inside a shrunken list so the panel
 // never renders empty rows.
 static void candidateWindowClampTest() {
-  BKCandidatePanel *panel = [[BKCandidatePanel alloc] init];
-  BKHeadlessTextClient *client = [[BKHeadlessTextClient alloc] init];
-  client.documentText = @"";
-  client.selection = NSMakeRange(0, 0);
+  beankey::macos::CandidateWindow window;
 
   beankey::v2::StateResponse wide;
   wide.set_candidate_window(beankey::v2::CANDIDATE_WINDOW_SELECTING);
@@ -785,8 +782,8 @@ static void candidateWindowClampTest() {
     candidate->set_index(static_cast<uint32_t>(index));
     candidate->set_is_regular(true);
   }
-  [panel showState:wide client:client];
-  const auto revealed = [panel candidateForDigit:0];
+  window.update(wide);
+  const auto revealed = window.candidateForDigit(wide, 0);
   require(revealed && *revealed == 11,
           "selection reveals the expected candidate window");
 
@@ -799,13 +796,18 @@ static void candidateWindowClampTest() {
     candidate->set_index(static_cast<uint32_t>(index));
     candidate->set_is_regular(true);
   }
-  [panel showState:shrunk client:client];
-  const auto first = [panel candidateForDigit:0];
+  window.update(shrunk);
+  const auto first = window.candidateForDigit(shrunk, 0);
   require(first && *first == 0,
           "a shrunken list without selection resets the window to the first row");
-  require(![panel candidateForDigit:3],
+  require(!window.candidateForDigit(shrunk, 3),
           "the shrunken window has only three rows");
-  [panel reset];
+
+  shrunk.set_candidate_window(beankey::v2::CANDIDATE_WINDOW_PREVIEW);
+  window.update(shrunk);
+  require(window.end() - window.begin() == 1 &&
+              !window.candidateForDigit(shrunk, 0),
+          "a preview shows one candidate without capturing digits");
 }
 
 int main() {

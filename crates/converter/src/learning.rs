@@ -169,48 +169,12 @@ impl LearningMemory {
         Ok(output)
     }
 
-    pub(crate) fn exact_match(&self, ruby: &str) -> Result<Vec<DictionaryEntry>, LearningError> {
-        self.lookup(ruby, MatchKind::Exact, usize::MAX)
-    }
-
-    pub(crate) fn matches_from_start(
-        &self,
-        ruby: &str,
-        maximum_length: usize,
-    ) -> Result<Vec<DictionaryEntry>, LearningError> {
-        self.lookup(ruby, MatchKind::Prefixes, maximum_length)
-    }
-
-    pub(crate) fn predict(&self, ruby: &str) -> Result<Vec<DictionaryEntry>, LearningError> {
-        self.lookup(ruby, MatchKind::Completions, usize::MAX)
-    }
-
-    fn lookup(
-        &self,
-        ruby: &str,
-        kind: MatchKind,
-        maximum_length: usize,
-    ) -> Result<Vec<DictionaryEntry>, LearningError> {
-        let state = self.lock()?;
-        if !state.mode.uses_memory() || ruby.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut ids = Vec::new();
-        for grapheme in UnicodeSegmentation::graphemes(ruby, true).take(maximum_length) {
-            match state.character_ids.id(grapheme) {
-                Some(id) => ids.push(id),
-                None if matches!(kind, MatchKind::Prefixes) => break,
-                None => return Ok(Vec::new()),
-            }
-        }
-        let persisted = state.persisted_index.lookup(&ids, kind);
-        let temporary = state.temporary_index.lookup(&ids, kind);
-        Ok(persisted
-            .into_iter()
-            .map(|index| &state.persisted[index])
-            .chain(temporary.into_iter().map(|index| &state.temporary[index]))
-            .map(learned_entry)
-            .collect())
+    /// Locks the memory once so a conversion can query every lattice position
+    /// through [`LearningLookup`] without re-locking or re-reading the clock.
+    pub(crate) fn lookup_guard(&self) -> Result<LearningLookup<'_>, LearningError> {
+        Ok(LearningLookup {
+            state: self.lock()?,
+        })
     }
 
     pub(crate) fn validate(&self) -> Result<(), LearningError> {
@@ -346,6 +310,30 @@ impl LearningMemory {
     }
 }
 
+/// Holds the learning lock for one conversion so that each lattice position does
+/// not re-acquire the mutex or re-read the day clock.
+pub(crate) struct LearningLookup<'a> {
+    state: MutexGuard<'a, LearningState>,
+}
+
+impl LearningLookup<'_> {
+    pub(crate) fn exact_match(&self, ruby: &str) -> Vec<DictionaryEntry> {
+        self.state.lookup(ruby, MatchKind::Exact, usize::MAX)
+    }
+
+    pub(crate) fn matches_from_start(
+        &self,
+        ruby: &str,
+        maximum_length: usize,
+    ) -> Vec<DictionaryEntry> {
+        self.state.lookup(ruby, MatchKind::Prefixes, maximum_length)
+    }
+
+    pub(crate) fn predict(&self, ruby: &str) -> Vec<DictionaryEntry> {
+        self.state.lookup(ruby, MatchKind::Completions, usize::MAX)
+    }
+}
+
 fn learns_individual_word(entry: &DictionaryEntry) -> bool {
     let left = entry.left_id;
     !(147..=554).contains(&left)
@@ -410,6 +398,28 @@ fn join_entries(entries: &[DictionaryEntry]) -> DictionaryEntry {
 }
 
 impl LearningState {
+    fn lookup(&self, ruby: &str, kind: MatchKind, maximum_length: usize) -> Vec<DictionaryEntry> {
+        if !self.mode.uses_memory() || ruby.is_empty() {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        for grapheme in UnicodeSegmentation::graphemes(ruby, true).take(maximum_length) {
+            match self.character_ids.id(grapheme) {
+                Some(id) => ids.push(id),
+                None if matches!(kind, MatchKind::Prefixes) => break,
+                None => return Vec::new(),
+            }
+        }
+        let persisted = self.persisted_index.lookup(&ids, kind);
+        let temporary = self.temporary_index.lookup(&ids, kind);
+        persisted
+            .into_iter()
+            .map(|index| &self.persisted[index])
+            .chain(temporary.into_iter().map(|index| &self.temporary[index]))
+            .map(learned_entry)
+            .collect()
+    }
+
     fn refresh_day(&mut self, today: u16) {
         if self.today == today {
             return;
@@ -543,45 +553,71 @@ fn save_records(
     records.sort_by_key(|record| std::cmp::Reverse(record.last_used_day));
     records.truncate(state.max_count);
     let files = encode_files(records, &state.character_ids)?;
-    write_temporary(&state.directory, LOUDS_FILE, &files.louds)?;
+    // Discard staged files left by an earlier failed write before staging this one.
+    remove_temporary_files(&state.directory)?;
     write_temporary(&state.directory, LOUDS_CHARS_FILE, &files.characters)?;
     write_temporary(&state.directory, METADATA_FILE, &files.metadata)?;
     for (index, shard) in files.shards.iter().enumerate() {
         write_temporary(&state.directory, &shard_file(index), shard)?;
     }
+    write_temporary(&state.directory, LOUDS_FILE, &files.louds)?;
     let pause = state.directory.join(PAUSE_FILE);
     fs::write(&pause, []).map_err(|source| LearningError::Io {
         path: pause.clone(),
         source,
     })?;
-    restore_temporary(&state.directory, LOUDS_CHARS_FILE)?;
-    restore_temporary(&state.directory, METADATA_FILE)?;
+    // Publish every file with an atomic rename so readers never observe a copy in
+    // progress. The LOUDS topology is read first upstream, so it is published last.
+    publish_temporary(&state.directory, LOUDS_CHARS_FILE)?;
+    publish_temporary(&state.directory, METADATA_FILE)?;
     for index in 0..files.shards.len() {
-        restore_temporary(&state.directory, &shard_file(index))?;
+        publish_temporary(&state.directory, &shard_file(index))?;
     }
-    // The LOUDS topology is the first file read by upstream, so publish it last.
-    restore_temporary(&state.directory, LOUDS_FILE)?;
+    // A smaller memory no longer owns the higher-numbered shards.
+    remove_obsolete_shards(&state.directory, files.shards.len())?;
+    publish_temporary(&state.directory, LOUDS_FILE)?;
+    remove_temporary_files(&state.directory)?;
     remove_file_if_present(&pause)?;
     Ok(())
 }
 
+/// Restores the staged files of an interrupted publish.
+///
+/// Files are published in a fixed order, so a crash leaves the already-published
+/// files without their `.2` staging and the remaining files with it. A staged
+/// file followed by a missing one means the staging itself was lost, which is
+/// inconsistent and fails instead of publishing a partially written memory.
 fn recover_if_paused(directory: &Path) -> Result<(), LearningError> {
     let pause = directory.join(PAUSE_FILE);
     if !pause.exists() {
         return Ok(());
     }
-    restore_temporary(directory, LOUDS_CHARS_FILE)?;
-    restore_temporary(directory, METADATA_FILE)?;
+    let mut names = vec![LOUDS_CHARS_FILE.to_owned(), METADATA_FILE.to_owned()];
     let mut shards = read_directory(directory)?
         .into_iter()
         .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| name.starts_with("memory") && name.ends_with(".loudstxt3.2"))
+        .filter_map(|name| {
+            let base = name.strip_suffix(".2")?;
+            shard_file_index(base).map(|index| (index, base.to_owned()))
+        })
         .collect::<Vec<_>>();
     shards.sort();
-    for temporary in shards {
-        restore_temporary(directory, temporary.trim_end_matches(".2"))?;
+    names.extend(shards.into_iter().map(|(_, name)| name));
+    names.push(LOUDS_FILE.to_owned());
+
+    let mut staged = false;
+    for name in &names {
+        let present = temporary_path(directory, name).exists();
+        if present {
+            staged = true;
+            publish_temporary(directory, name)?;
+        } else if staged {
+            return Err(LearningError::InvalidData(
+                "paused learning memory is missing staged files",
+            ));
+        }
     }
-    restore_temporary(directory, LOUDS_FILE)?;
+    remove_temporary_files(directory)?;
     remove_file_if_present(&pause)?;
     Ok(())
 }
@@ -784,19 +820,55 @@ fn decode_directory(directory: &Path) -> Result<Vec<LearningRecord>, LearningErr
 }
 
 fn write_temporary(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), LearningError> {
-    let path = directory.join(format!("{name}.2"));
+    let path = temporary_path(directory, name);
     fs::write(&path, bytes).map_err(|source| LearningError::Io { path, source })
 }
 
-fn restore_temporary(directory: &Path, name: &str) -> Result<(), LearningError> {
-    let source_path = directory.join(format!("{name}.2"));
+fn temporary_path(directory: &Path, name: &str) -> PathBuf {
+    directory.join(format!("{name}.2"))
+}
+
+fn publish_temporary(directory: &Path, name: &str) -> Result<(), LearningError> {
+    let source = temporary_path(directory, name);
     let destination = directory.join(name);
-    fs::copy(&source_path, &destination)
-        .map(|_| ())
-        .map_err(|source| LearningError::Io {
-            path: destination,
-            source,
-        })
+    fs::rename(&source, &destination).map_err(|source| LearningError::Io {
+        path: destination,
+        source,
+    })
+}
+
+fn remove_temporary_files(directory: &Path) -> Result<(), LearningError> {
+    for entry in read_directory(directory)? {
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        let Some(base) = name.strip_suffix(".2") else {
+            continue;
+        };
+        if is_memory_file(base) {
+            remove_file_if_present(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_obsolete_shards(directory: &Path, shard_count: usize) -> Result<(), LearningError> {
+    for entry in read_directory(directory)? {
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if shard_file_index(&name).is_some_and(|index| index >= shard_count) {
+            remove_file_if_present(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+fn shard_file_index(name: &str) -> Option<usize> {
+    name.strip_prefix("memory")?
+        .strip_suffix(".loudstxt3")?
+        .parse()
+        .ok()
 }
 
 fn shard_file(index: usize) -> String {
@@ -984,7 +1056,13 @@ mod tests {
                         .map(learned_entry)
                         .collect()
                 };
-                assert_eq!(memory.matches_from_start(ruby, maximum).unwrap(), expected);
+                assert_eq!(
+                    memory
+                        .lookup_guard()
+                        .unwrap()
+                        .matches_from_start(ruby, maximum),
+                    expected
+                );
             }
             let (exact, predictions): (Vec<_>, Vec<_>) = {
                 let state = memory.lock().unwrap();
@@ -1011,13 +1089,19 @@ mod tests {
                     .collect();
                 (exact, predictions)
             };
-            assert_eq!(memory.exact_match(ruby).unwrap(), exact);
-            assert_eq!(memory.predict(ruby).unwrap(), predictions);
+            assert_eq!(memory.lookup_guard().unwrap().exact_match(ruby), exact);
+            assert_eq!(memory.lookup_guard().unwrap().predict(ruby), predictions);
         }
         // Disabled learning must not expose either index.
         memory.lock().unwrap().mode = LearningMode::Nothing;
-        assert!(memory.matches_from_start("カナ", 20).unwrap().is_empty());
-        assert!(memory.predict("カ").unwrap().is_empty());
+        assert!(
+            memory
+                .lookup_guard()
+                .unwrap()
+                .matches_from_start("カナ", 20)
+                .is_empty()
+        );
+        assert!(memory.lookup_guard().unwrap().predict("カ").is_empty());
     }
 
     fn controlled_memory(directory: &Path, day: &Arc<AtomicU16>) -> LearningMemory {
@@ -1060,8 +1144,17 @@ mod tests {
         assert_eq!(records[0].last_updated_day, 133);
         assert_eq!(records[0].count, 1);
         let reopened = controlled_memory(&directory, &day);
-        assert!(reopened.exact_match("カナ").unwrap().is_empty());
-        assert_eq!(reopened.exact_match("カニ").unwrap()[0].word, "新しい語");
+        assert!(
+            reopened
+                .lookup_guard()
+                .unwrap()
+                .exact_match("カナ")
+                .is_empty()
+        );
+        assert_eq!(
+            reopened.lookup_guard().unwrap().exact_match("カニ")[0].word,
+            "新しい語"
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1095,8 +1188,14 @@ mod tests {
             assert!((132..=133).contains(&record.last_updated_day));
         }
         let reopened = controlled_memory(&directory, &day);
-        assert_eq!(reopened.exact_match("カナ").unwrap()[0].word, "保存語");
-        assert_eq!(reopened.exact_match("カニ").unwrap()[0].word, "一時語");
+        assert_eq!(
+            reopened.lookup_guard().unwrap().exact_match("カナ")[0].word,
+            "保存語"
+        );
+        assert_eq!(
+            reopened.lookup_guard().unwrap().exact_match("カニ")[0].word,
+            "一時語"
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 
@@ -1150,19 +1249,37 @@ mod tests {
         }
 
         day.store(133, Ordering::SeqCst);
-        assert!(memory.exact_match("カナ").unwrap().is_empty());
-        assert!(memory.exact_match("ガク").unwrap().is_empty());
-        assert_eq!(memory.exact_match("カニ").unwrap()[0].word, "保存");
-        assert_eq!(memory.exact_match("カク").unwrap()[0].word, "一時");
+        assert!(
+            memory
+                .lookup_guard()
+                .unwrap()
+                .exact_match("カナ")
+                .is_empty()
+        );
+        assert!(
+            memory
+                .lookup_guard()
+                .unwrap()
+                .exact_match("ガク")
+                .is_empty()
+        );
         assert_eq!(
-            memory.matches_from_start("カニ", 2).unwrap()[0].word,
+            memory.lookup_guard().unwrap().exact_match("カニ")[0].word,
             "保存"
         );
         assert_eq!(
-            memory.matches_from_start("カク", 2).unwrap()[0].word,
+            memory.lookup_guard().unwrap().exact_match("カク")[0].word,
             "一時"
         );
-        assert_eq!(memory.predict("カ").unwrap().len(), 2);
+        assert_eq!(
+            memory.lookup_guard().unwrap().matches_from_start("カニ", 2)[0].word,
+            "保存"
+        );
+        assert_eq!(
+            memory.lookup_guard().unwrap().matches_from_start("カク", 2)[0].word,
+            "一時"
+        );
+        assert_eq!(memory.lookup_guard().unwrap().predict("カ").len(), 2);
         for learned in memory.entries().unwrap() {
             assert_eq!(learned.value(), learning_value(2, &learned.ruby));
         }
@@ -1282,6 +1399,14 @@ mod tests {
         );
         memory.learn(&candidate).unwrap();
         assert!(memory.commit().unwrap());
+        // Restage every file as an interrupted publish leaves them before renaming.
+        for entry in fs::read_dir(&directory).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            if is_memory_file(&name) && !name.ends_with(".2") && name != PAUSE_FILE {
+                let bytes = fs::read(directory.join(&name)).unwrap();
+                fs::write(temporary_path(&directory, &name), bytes).unwrap();
+            }
+        }
         fs::write(directory.join(PAUSE_FILE), []).unwrap();
 
         let recovered =
@@ -1289,6 +1414,11 @@ mod tests {
                 .unwrap();
 
         assert!(!directory.join(PAUSE_FILE).exists());
+        assert!(
+            fs::read_dir(&directory)
+                .unwrap()
+                .all(|entry| { !entry.unwrap().file_name().to_string_lossy().ends_with(".2") })
+        );
         assert!(
             recovered
                 .entries()
@@ -1424,7 +1554,40 @@ mod tests {
     }
 
     #[test]
-    fn save_records_recovers_lingering_pause_and_fails_when_backup_is_missing() {
+    fn atomic_publish_leaves_no_staged_files_and_removes_obsolete_shards() {
+        let directory = temporary_directory("learning-atomic-publish");
+        let memory = LearningMemory::open(
+            &directory,
+            LearningMode::InputAndOutput,
+            128,
+            character_ids(),
+        )
+        .unwrap();
+        memory.learn(&single_candidate("単語", "タンゴ")).unwrap();
+        // Stand in for a larger earlier memory and a failed write that left staging files.
+        fs::write(directory.join(shard_file(1)), b"stale shard").unwrap();
+        fs::write(directory.join("memory.bin.2"), b"stale staging").unwrap();
+
+        assert!(memory.commit().unwrap());
+
+        let names = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            names.iter().all(|name| !name.ends_with(".2")),
+            "staging files survived a successful publish: {names:?}"
+        );
+        assert!(!directory.join(shard_file(1)).exists());
+        let reopened =
+            LearningMemory::open(&directory, LearningMode::OnlyOutput, 128, character_ids())
+                .unwrap();
+        assert_eq!(reopened.entries().unwrap()[0].word, "単語");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn save_records_rejects_a_pause_with_partially_missing_staging() {
         let directory = temporary_directory("pause-guard");
         let memory = LearningMemory::open(
             &directory,
@@ -1443,10 +1606,13 @@ mod tests {
         memory.learn(&initial).unwrap();
         memory.commit().unwrap();
 
-        // Simulate a lingering .pause whose backup file is missing: saving must fail
-        // before overwriting any remaining .2 backups or live files.
+        // Simulate a lingering pause whose staging stopped after the first two files:
+        // saving must fail instead of publishing a partially written memory.
+        for name in [LOUDS_CHARS_FILE, METADATA_FILE] {
+            let live = fs::read(directory.join(name)).unwrap();
+            fs::write(temporary_path(&directory, name), live).unwrap();
+        }
         fs::write(directory.join(PAUSE_FILE), []).unwrap();
-        fs::remove_file(directory.join(format!("{LOUDS_FILE}.2"))).unwrap();
         let next = Candidate::single(
             "次回".into(),
             -10.0,

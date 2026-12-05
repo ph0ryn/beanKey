@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use beankey_converter::{
     EfficientNGram, NGramError, ZenzInferenceError, ZenzInferenceSequence, ZenzLanguageModel,
@@ -41,6 +41,48 @@ impl ZenzPersonalizationModels {
     }
 }
 
+type LivenessProbe = Box<dyn Fn() -> bool + Send + Sync>;
+
+/// Cancellation scope for one daemon connection.
+///
+/// Each connection owns its own token, so cancelling a burst, losing a client,
+/// or shutting down one connection never aborts another connection's inference.
+#[derive(Clone, Default)]
+pub(crate) struct ZenzCancellation {
+    state: Arc<CancellationState>,
+}
+
+#[derive(Default)]
+struct CancellationState {
+    cancelled: AtomicBool,
+    liveness: OnceLock<LivenessProbe>,
+}
+
+impl ZenzCancellation {
+    /// Marks this connection's queued and active work as cancelled.
+    pub(crate) fn cancel(&self) {
+        self.state.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Installs the probe that detects a disconnected client during inference.
+    pub(crate) fn watch_connection(&self, probe: impl Fn() -> bool + Send + Sync + 'static) {
+        let _ = self.state.liveness.set(Box::new(probe));
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.state.cancelled.load(Ordering::Acquire)
+            || self
+                .state
+                .liveness
+                .get()
+                .is_some_and(|is_alive| !is_alive())
+    }
+
+    fn same_scope(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
 /// Connection-local handle to the single model context.
 ///
 /// Immutable metadata is cached outside the mutex so it stays available even
@@ -51,8 +93,13 @@ pub(crate) struct SharedZenzModel {
     model: Arc<Mutex<Box<dyn ZenzLanguageModel + Send>>>,
     vocabulary_size: usize,
     eos_token: i32,
+    /// Cancellation of the burst that currently owns the model.
     cancelled: Arc<AtomicBool>,
+    /// Set once for the whole daemon; no later burst may start decoding.
+    shutdown: Arc<AtomicBool>,
     llama_cancellation: Option<CancellationFlag>,
+    /// Connection scope of the burst currently holding the model.
+    owner: Arc<Mutex<Option<ZenzCancellation>>>,
 }
 
 impl SharedZenzModel {
@@ -76,22 +123,46 @@ impl SharedZenzModel {
             vocabulary_size,
             eos_token,
             cancelled: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
             llama_cancellation,
+            owner: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Requests cooperative cancellation of in-flight inference.
+    /// Requests cancellation for one connection.
     ///
-    /// This never takes the model lock, so a deadline or session reset can stop
-    /// a decode that another thread is currently running.
-    pub(crate) fn cancel(&self) {
+    /// The connection token is cancelled unconditionally, but the in-flight
+    /// decode is aborted only while that same connection owns the model, so a
+    /// disconnecting client cannot interrupt another client's inference.
+    pub(crate) fn cancel(&self, connection: &ZenzCancellation) {
+        connection.cancel();
+        let owner = self
+            .owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owner
+            .as_ref()
+            .is_some_and(|owner| owner.same_scope(connection))
+        {
+            self.cancel_active_decode();
+        }
+    }
+
+    /// Cancels every connection's inference for daemon shutdown.
+    pub(crate) fn cancel_all(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.cancel_active_decode();
+    }
+
+    fn cancel_active_decode(&self) {
         self.cancelled.store(true, Ordering::Release);
         if let Some(cancellation) = &self.llama_cancellation {
             cancellation.cancel();
         }
     }
 
-    pub(crate) fn reset_cancellation(&self) {
+    /// Clears the cancellation of the burst that no longer owns the model.
+    fn reset_active_cancellation(&self) {
         self.cancelled.store(false, Ordering::Release);
         if let Some(cancellation) = &self.llama_cancellation {
             cancellation.reset();
@@ -99,7 +170,8 @@ impl SharedZenzModel {
     }
 
     fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.shutdown.load(Ordering::Acquire)
+            || self.cancelled.load(Ordering::Acquire)
             || self
                 .llama_cancellation
                 .as_ref()
@@ -125,18 +197,27 @@ impl SharedZenzModel {
     ///
     /// Callers must drop the guard before session state changes or IPC so the
     /// shared model is not serialized behind unrelated work.
-    pub(crate) fn lock_scoped(&self) -> Result<ZenzModelBurst<'_>, ZenzInferenceError> {
+    pub(crate) fn lock_scoped(
+        &self,
+        connection: &ZenzCancellation,
+    ) -> Result<ZenzModelBurst<'_>, ZenzInferenceError> {
         let model = self
             .model
             .lock()
             .map_err(|_| ZenzInferenceError::Poisoned)?;
-        // A cancellation requested before this burst belongs to older work, so
-        // clear it once this burst owns the model exclusively. Clearing before
-        // the lock would let a queued request erase a cancellation that the
-        // active burst is about to observe.
-        self.reset_cancellation();
+        // The previous burst released the model, so its cancellation is stale;
+        // this burst starts fresh unless this connection or the daemon is gone.
+        if self.shutdown.load(Ordering::Acquire) || connection.is_cancelled() {
+            return Err(ZenzInferenceError::Cancelled);
+        }
+        self.reset_active_cancellation();
+        *self
+            .owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(connection.clone());
         Ok(ZenzModelBurst {
             shared: self,
+            connection: connection.clone(),
             model,
         })
     }
@@ -177,7 +258,35 @@ impl ZenzLanguageModel for SharedZenzModel {
 /// Exclusive model guard for a single inference burst.
 pub(crate) struct ZenzModelBurst<'a> {
     shared: &'a SharedZenzModel,
+    connection: ZenzCancellation,
     model: MutexGuard<'a, Box<dyn ZenzLanguageModel + Send>>,
+}
+
+impl Drop for ZenzModelBurst<'_> {
+    fn drop(&mut self) {
+        // Runs while the model guard is still held, so a concurrent `cancel`
+        // cannot mistake the next burst's owner for this one.
+        let mut owner = self
+            .shared
+            .owner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if owner
+            .as_ref()
+            .is_some_and(|owner| owner.same_scope(&self.connection))
+        {
+            *owner = None;
+        }
+    }
+}
+
+impl ZenzModelBurst<'_> {
+    fn check_cancelled(&self) -> Result<(), ZenzInferenceError> {
+        if self.connection.is_cancelled() {
+            return Err(ZenzInferenceError::Cancelled);
+        }
+        self.shared.check_cancelled()
+    }
 }
 
 impl ZenzLanguageModel for ZenzModelBurst<'_> {
@@ -190,18 +299,20 @@ impl ZenzLanguageModel for ZenzModelBurst<'_> {
     }
 
     fn tokenize(&mut self, text: &str, add_special: bool) -> Result<Vec<i32>, ZenzInferenceError> {
-        self.shared.check_cancelled()?;
+        self.check_cancelled()?;
         self.model.tokenize(text, add_special)
     }
 
     fn token_to_piece(&mut self, token: i32) -> Result<Vec<u8>, ZenzInferenceError> {
-        self.shared.check_cancelled()?;
+        self.check_cancelled()?;
         self.model.token_to_piece(token)
     }
 
     fn next_logits(&mut self, tokens: &[i32]) -> Result<Vec<f32>, ZenzInferenceError> {
-        self.shared.check_cancelled()?;
-        self.model.next_logits(tokens)
+        self.check_cancelled()?;
+        let logits = self.model.next_logits(tokens)?;
+        self.check_cancelled()?;
+        Ok(logits)
     }
 
     fn logits_for_suffix(
@@ -210,8 +321,12 @@ impl ZenzLanguageModel for ZenzModelBurst<'_> {
         start_index: usize,
         sequence: ZenzInferenceSequence,
     ) -> Result<Vec<f32>, ZenzInferenceError> {
-        self.shared.check_cancelled()?;
-        self.model.logits_for_suffix(tokens, start_index, sequence)
+        self.check_cancelled()?;
+        let logits = self
+            .model
+            .logits_for_suffix(tokens, start_index, sequence)?;
+        self.check_cancelled()?;
+        Ok(logits)
     }
 }
 
@@ -297,7 +412,7 @@ mod tests {
     use beankey_converter::{ZenzInferenceError, ZenzLanguageModel};
     use beankey_llama::LlamaError;
 
-    use super::{SharedZenzModel, inference_error};
+    use super::{SharedZenzModel, ZenzCancellation, inference_error};
 
     #[derive(Clone, Default)]
     struct CountingModel {
@@ -362,7 +477,7 @@ mod tests {
             ZenzInferenceError::Poisoned
         );
         assert_eq!(
-            model.lock_scoped().err(),
+            model.lock_scoped(&ZenzCancellation::default()).err(),
             Some(ZenzInferenceError::Poisoned)
         );
     }
@@ -370,7 +485,7 @@ mod tests {
     #[test]
     fn scoped_burst_holds_one_lock_across_model_calls() {
         let model = SharedZenzModel::new(Box::new(CountingModel::default()));
-        let mut burst = model.lock_scoped().unwrap();
+        let mut burst = model.lock_scoped(&ZenzCancellation::default()).unwrap();
         assert!(model.model.try_lock().is_err());
 
         assert_eq!(burst.tokenize("x", false).unwrap(), vec![1]);
@@ -382,23 +497,24 @@ mod tests {
     }
 
     #[test]
-    fn queued_burst_does_not_clear_the_active_burst_cancellation() {
+    fn queued_burst_cannot_clear_the_active_burst_cancellation() {
         let model = SharedZenzModel::new(Box::new(CountingModel::default()));
         let queued_model = model.clone();
-        let mut active = model.lock_scoped().unwrap();
+        let connection = ZenzCancellation::default();
+        let mut active = model.lock_scoped(&connection).unwrap();
         // The active burst is cancelled while it still owns the model lock.
-        model.cancel();
+        model.cancel(&connection);
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let queued = scope.spawn(move || {
                 entered_tx.send(()).unwrap();
                 // Blocks on the mutex until the active burst releases it.
-                queued_model.lock_scoped().map(|_| ())
+                queued_model
+                    .lock_scoped(&ZenzCancellation::default())
+                    .map(|_| ())
             });
             entered_rx.recv().unwrap();
-            // Give a caller that clears the flag before locking time to reach
-            // that point; the fix must not clear it until it owns the lock.
             std::thread::sleep(std::time::Duration::from_millis(50));
             assert_eq!(
                 active.tokenize("x", false).unwrap_err(),
@@ -415,17 +531,86 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_one_connection_does_not_abort_another_connections_burst() {
+        let model = SharedZenzModel::new(Box::new(CountingModel::default()));
+        let active_connection = ZenzCancellation::default();
+        let other_connection = ZenzCancellation::default();
+        let mut active = model.lock_scoped(&active_connection).unwrap();
+
+        model.cancel(&other_connection);
+        assert_eq!(
+            active.next_logits(&[1]).unwrap(),
+            vec![0.0; 8],
+            "cancelling a queued connection must not abort the active decode"
+        );
+
+        drop(active);
+        assert_eq!(
+            model.lock_scoped(&other_connection).err(),
+            Some(ZenzInferenceError::Cancelled)
+        );
+    }
+
+    #[test]
+    fn a_disconnected_client_stops_the_burst_without_reaching_the_model() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let connection = ZenzCancellation::default();
+        let probe = Arc::clone(&alive);
+        connection.watch_connection(move || probe.load(Ordering::SeqCst));
+        let model = SharedZenzModel::new(Box::new(CountingModel {
+            calls: Arc::clone(&calls),
+        }));
+        let mut burst = model.lock_scoped(&connection).unwrap();
+        burst.tokenize("x", false).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        alive.store(false, Ordering::SeqCst);
+        assert_eq!(
+            burst.next_logits(&[1]).unwrap_err(),
+            ZenzInferenceError::Cancelled
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "cancelled work must not reach the native model"
+        );
+    }
+
+    #[test]
+    fn daemon_shutdown_aborts_the_active_burst_and_later_bursts() {
+        let model = SharedZenzModel::new(Box::new(CountingModel::default()));
+        let connection = ZenzCancellation::default();
+        let mut burst = model.lock_scoped(&connection).unwrap();
+
+        model.cancel_all();
+        assert_eq!(
+            burst.next_logits(&[1]).unwrap_err(),
+            ZenzInferenceError::Cancelled
+        );
+        drop(burst);
+
+        let other_connection = ZenzCancellation::default();
+        assert_eq!(
+            model.lock_scoped(&other_connection).err(),
+            Some(ZenzInferenceError::Cancelled),
+            "shutdown cancellation must cover every later connection"
+        );
+    }
+
+    #[test]
     fn cancellation_stops_the_burst_and_later_calls_without_retrying() {
         let calls = Arc::new(AtomicUsize::new(0));
         let mut model = SharedZenzModel::new(Box::new(CountingModel {
             calls: Arc::clone(&calls),
         }));
-        let mut burst = model.lock_scoped().unwrap();
+        let connection = ZenzCancellation::default();
+        let mut burst = model.lock_scoped(&connection).unwrap();
         burst.tokenize("x", false).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         // Cancellation must not wait for the model mutex held by this burst.
-        model.cancel();
+        model.cancel(&connection);
         assert_eq!(
             burst.tokenize("x", false).unwrap_err(),
             ZenzInferenceError::Cancelled
@@ -439,8 +624,8 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-        model.reset_cancellation();
-        assert_eq!(model.next_logits(&[1]).unwrap(), vec![0.0; 8]);
+        let mut fresh = model.lock_scoped(&ZenzCancellation::default()).unwrap();
+        assert_eq!(fresh.next_logits(&[1]).unwrap(), vec![0.0; 8]);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 

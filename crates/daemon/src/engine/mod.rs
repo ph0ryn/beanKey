@@ -12,10 +12,11 @@ use std::sync::Arc;
 
 use beankey_converter::{
     Candidate as ConverterCandidate, ComposingText, ConversionSession, DictionaryError,
-    InputStyle as ConverterInputStyle, InputTableRegistry, LmTypoCandidate, NormalConverter,
-    PostCompositionPrediction, PostCompositionPredictor, PredictionMode, RequestOptions,
-    SelectionError, ZenzConversionCache, ZenzConversionError, ZenzConversionOptions, ZenzEvaluator,
-    ZenzLanguageModel, ZenzVersionConfig, convert, experimental_typo_correction, to_hiragana,
+    InputStyle as ConverterInputStyle, InputTableRegistry, LearningError, LmTypoCandidate,
+    NormalConverter, PostCompositionPrediction, PostCompositionPredictor, PredictionMode,
+    RequestOptions, SelectionError, ZenzConversionCache, ZenzConversionError,
+    ZenzConversionOptions, ZenzEvaluator, ZenzLanguageModel, ZenzVersionConfig, convert,
+    experimental_typo_correction, to_hiragana,
 };
 
 use crate::config::{DaemonConfig, LearningConfig};
@@ -49,6 +50,8 @@ pub struct Engine {
     /// live sessions and an ended ID becomes unknown.
     sessions: HashMap<String, SessionState>,
     zenz_evaluator: ZenzEvaluator,
+    /// Cancellation scope shared by the inference bursts of this connection.
+    zenz_cancellation: zenz::ZenzCancellation,
 }
 
 /// Per-request view over the shared resources, one session, and the native
@@ -58,6 +61,7 @@ pub struct Engine {
 struct SessionContext<'a> {
     resources: &'a SharedResources,
     zenz_evaluator: &'a mut ZenzEvaluator,
+    zenz_cancellation: &'a zenz::ZenzCancellation,
 }
 
 impl Engine {
@@ -68,6 +72,7 @@ impl Engine {
             resources: Arc::clone(&self.resources),
             sessions: HashMap::new(),
             zenz_evaluator: ZenzEvaluator::default(),
+            zenz_cancellation: zenz::ZenzCancellation::default(),
         }
     }
 
@@ -76,6 +81,7 @@ impl Engine {
             resources: Arc::new(resources),
             sessions: HashMap::new(),
             zenz_evaluator: ZenzEvaluator::default(),
+            zenz_cancellation: zenz::ZenzCancellation::default(),
         }
     }
 
@@ -105,13 +111,35 @@ impl Engine {
         )?))
     }
 
-    /// Requests cooperative cancellation of any in-flight Zenzai inference.
+    /// Requests cooperative cancellation of this connection's in-flight Zenzai
+    /// inference.
     ///
-    /// A deadline or session reset can call this from another thread; the model
-    /// lock is never taken, so an active decode observes the abort flag.
+    /// A disconnect, deadline or session reset can call this from another thread;
+    /// the model lock is never taken, so an active decode observes the abort flag.
+    /// Bursts owned by other connections are left untouched.
     pub fn cancel_zenz_inference(&self) {
         if let Some(model) = &self.resources.zenz_model {
-            model.cancel();
+            model.cancel(&self.zenz_cancellation);
+        }
+    }
+
+    /// Cancels inference for every connection when the daemon is shutting down.
+    pub fn cancel_all_zenz_inference(&self) {
+        if let Some(model) = &self.resources.zenz_model {
+            model.cancel_all();
+        }
+    }
+
+    /// Wires the connection liveness probe into this connection's cancellation.
+    pub(crate) fn watch_connection(&self, probe: impl Fn() -> bool + Send + Sync + 'static) {
+        self.zenz_cancellation.watch_connection(probe);
+    }
+
+    /// Flushes staged learning without requiring an `EndSession` request.
+    pub fn commit_learning(&self) -> Result<bool, LearningError> {
+        match &self.resources.learning_memory {
+            Some(memory) => memory.commit(),
+            None => Ok(false),
         }
     }
 
@@ -360,6 +388,7 @@ impl Engine {
             resources,
             sessions,
             zenz_evaluator,
+            zenz_cancellation,
         } = self;
         let Some(session) = sessions.get_mut(&session_id) else {
             return protocol_error(
@@ -381,6 +410,7 @@ impl Engine {
         let mut context = SessionContext {
             resources: &*resources,
             zenz_evaluator,
+            zenz_cancellation,
         };
         let mut retire = false;
         let response = match request {
@@ -1353,7 +1383,7 @@ impl SessionContext<'_> {
                 // clear a cancellation meant for the active decode.
                 // One lock covers the whole neural conversion and prediction burst;
                 // IPC and session finalization stay outside it.
-                let mut model = shared_model.lock_scoped()?;
+                let mut model = shared_model.lock_scoped(self.zenz_cancellation)?;
                 let evaluated_candidate = convert(
                     &mut session.conversion,
                     &converter,

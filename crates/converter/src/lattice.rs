@@ -481,6 +481,12 @@ impl<'a> NormalConverter<'a> {
         let mut nodes = Vec::new();
         let mut surface_nodes = vec![Vec::new(); surface_count];
         let mut input_nodes = vec![Vec::new(); composing.input().len()];
+        // Lattice positions share one learning lock instead of locking per character.
+        let learning = self
+            .learning_memory
+            .as_ref()
+            .map(crate::LearningMemory::lookup_guard)
+            .transpose()?;
         for start in 0..surface_count {
             let suffix = katakana_graphemes[start..].concat();
             for matched in self
@@ -529,11 +535,9 @@ impl<'a> NormalConverter<'a> {
                 });
                 surface_nodes[start].push(node_index);
             }
-            let learned = self
-                .learning_memory
+            let learned = learning
                 .as_ref()
                 .map(|memory| memory.matches_from_start(&suffix, MAXIMUM_DICTIONARY_LENGTH))
-                .transpose()?
                 .unwrap_or_default();
             for entry in modifiers.additional_entries.iter().chain(&learned) {
                 let ruby_count = UnicodeSegmentation::graphemes(entry.ruby.as_str(), true).count();
@@ -580,8 +584,8 @@ impl<'a> NormalConverter<'a> {
                             .filter(|entry| entry.ruby == prefix.ruby)
                             .cloned(),
                     );
-                    if let Some(memory) = &self.learning_memory {
-                        entries.extend(memory.exact_match(&prefix.ruby)?);
+                    if let Some(memory) = &learning {
+                        entries.extend(memory.exact_match(&prefix.ruby));
                     }
                     for entry in entries {
                         let adjustment = typo_adjustment(&entry, prefix.penalty);
@@ -610,6 +614,10 @@ impl<'a> NormalConverter<'a> {
                 }
             }
         }
+
+        // The lattice and typo nodes are materialized; release the learning lock
+        // before scoring so other sessions can read learning during the search.
+        drop(learning);
 
         let mut results = Vec::new();
         for index in indices {
@@ -897,6 +905,11 @@ impl<'a> NormalConverter<'a> {
             .iter()
             .map(|entry| entry.word.as_str())
             .collect::<String>();
+        let learning = self
+            .learning_memory
+            .as_ref()
+            .map(crate::LearningMemory::lookup_guard)
+            .transpose()?;
         let mut output = Vec::new();
         for prefix in ruby_prefixes {
             let prefix_count = UnicodeSegmentation::graphemes(prefix.as_str(), true).count();
@@ -915,8 +928,8 @@ impl<'a> NormalConverter<'a> {
                     .filter(|entry| entry.ruby.starts_with(prefix) && entry.ruby != *prefix)
                     .cloned(),
             );
-            if let Some(memory) = &self.learning_memory {
-                entries.extend(memory.predict(prefix)?);
+            if let Some(memory) = &learning {
+                entries.extend(memory.predict(prefix));
             }
             for entry in entries {
                 let entry_ruby_count =

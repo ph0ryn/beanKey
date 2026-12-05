@@ -54,6 +54,7 @@ fn request_active_candidates(engine: &mut Engine, session: &mut SessionState) {
     let mut context = SessionContext {
         resources: &engine.resources,
         zenz_evaluator: &mut engine.zenz_evaluator,
+        zenz_cancellation: &engine.zenz_cancellation,
     };
     context
         .request_candidates_for_active_target(session, false, None)
@@ -902,6 +903,49 @@ fn learns_a_live_candidate_committed_with_enter() {
         Payload::EndSession(protocol::EndSession::default()),
     ));
     assert!(learning_directory.path().join("memory.louds").exists());
+}
+
+#[test]
+fn commits_staged_learning_when_a_session_never_ends() {
+    let state = tempfile::tempdir().unwrap();
+    let mut engine = Engine::open_with_learning(dictionary_root(), state.path()).unwrap();
+    resources_mut(&mut engine).default_input_style = beankey_converter::InputStyle::Direct;
+    let request = |request_id, payload| envelope(request_id, "commit-without-end-session", payload);
+    engine.handle(request(
+        1,
+        Payload::StartSession(protocol::StartSession {
+            surrounding_text: None,
+        }),
+    ));
+    engine.handle(request(
+        2,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            input: "はし".into(),
+            ..Default::default()
+        }),
+    ));
+    let Ok(committed) = reply(engine.handle(request(
+        3,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Enter as i32,
+            ..Default::default()
+        }),
+    ))) else {
+        panic!("conversion did not return state");
+    };
+    assert!(!committed.commit.is_empty());
+    assert!(!state.path().join("memory.louds").exists());
+
+    assert!(engine.commit_learning().unwrap());
+    assert!(state.path().join("memory.louds").exists());
+    let staged = std::fs::read_dir(state.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".2"))
+        .collect::<Vec<_>>();
+    assert!(staged.is_empty(), "staged files survived: {staged:?}");
+    assert!(!engine.commit_learning().unwrap());
 }
 
 struct FailingRemainderModel {

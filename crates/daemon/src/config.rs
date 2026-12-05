@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-const EXPECTED_CONTEXT_SIZE: usize = 512;
-const EXPECTED_BATCH_SIZE: usize = 512;
-const EXPECTED_MICRO_BATCH_SIZE: usize = 64;
+use beankey_llama::{
+    FIXED_BATCH_SIZE, FIXED_CONTEXT_SIZE, FIXED_FLASH_ATTENTION, FIXED_MICRO_BATCH_SIZE,
+};
 const MAX_CONVERSION_N_BEST: usize = 100;
 const MAX_LM_TYPO_N_BEST: usize = 64;
 const MAX_LM_TYPO_BEAM_SIZE: usize = 256;
@@ -237,10 +237,10 @@ pub struct InferenceConfig {
 impl Default for InferenceConfig {
     fn default() -> Self {
         Self {
-            context_size: EXPECTED_CONTEXT_SIZE,
-            batch_size: EXPECTED_BATCH_SIZE,
-            micro_batch_size: EXPECTED_MICRO_BATCH_SIZE,
-            flash_attention: true,
+            context_size: FIXED_CONTEXT_SIZE,
+            batch_size: FIXED_BATCH_SIZE,
+            micro_batch_size: FIXED_MICRO_BATCH_SIZE,
+            flash_attention: FIXED_FLASH_ATTENTION,
         }
     }
 }
@@ -328,10 +328,10 @@ impl DaemonConfig {
     }
 
     fn validate(&self) -> Result<(), DaemonConfigError> {
-        if self.inference.context_size != EXPECTED_CONTEXT_SIZE
-            || self.inference.batch_size != EXPECTED_BATCH_SIZE
-            || self.inference.micro_batch_size != EXPECTED_MICRO_BATCH_SIZE
-            || !self.inference.flash_attention
+        if self.inference.context_size != FIXED_CONTEXT_SIZE
+            || self.inference.batch_size != FIXED_BATCH_SIZE
+            || self.inference.micro_batch_size != FIXED_MICRO_BATCH_SIZE
+            || self.inference.flash_attention != FIXED_FLASH_ATTENTION
         {
             return Err(DaemonConfigError::UnsupportedInferenceProfile(
                 self.inference.clone(),
@@ -499,6 +499,20 @@ flash_attention = true
             DaemonConfig::parse(&profile),
             Err(DaemonConfigError::UnsupportedInferenceProfile(_))
         ));
+        let flash_attention = CONFIG.replace("flash_attention = true", "flash_attention = false");
+        assert!(matches!(
+            DaemonConfig::parse(&flash_attention),
+            Err(DaemonConfigError::UnsupportedInferenceProfile(_))
+        ));
+    }
+
+    #[test]
+    fn defaults_follow_the_shared_llama_inference_profile() {
+        let inference = InferenceConfig::default();
+        assert_eq!(inference.context_size, FIXED_CONTEXT_SIZE);
+        assert_eq!(inference.batch_size, FIXED_BATCH_SIZE);
+        assert_eq!(inference.micro_batch_size, FIXED_MICRO_BATCH_SIZE);
+        assert_eq!(inference.flash_attention, FIXED_FLASH_ATTENTION);
     }
 
     #[test]

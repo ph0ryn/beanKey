@@ -263,7 +263,11 @@ fn learns_persists_recovers_forgets_and_resets_selected_candidates() {
     session.select_candidate(index, &tables).unwrap();
     assert!(session.commit_learning().unwrap());
 
+    // Reproduce an interrupted atomic publish: the topology was staged but the
+    // published file was never renamed into place.
+    let staged = fs::read(directory.join("memory.louds")).unwrap();
     fs::remove_file(directory.join("memory.louds")).unwrap();
+    fs::write(directory.join("memory.louds.2"), staged).unwrap();
     fs::write(directory.join(".pause"), []).unwrap();
     let recovered = LearningMemory::open(
         &directory,

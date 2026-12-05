@@ -8,7 +8,13 @@ use std::sync::{Arc, Once};
 
 use llama_cpp_sys_2 as sys;
 
-pub const CONTEXT_TOKEN_LIMIT: usize = 512;
+/// Fixed inference profile shared with the daemon configuration schema.
+pub const FIXED_CONTEXT_SIZE: usize = 512;
+pub const FIXED_BATCH_SIZE: usize = 512;
+pub const FIXED_MICRO_BATCH_SIZE: usize = 64;
+pub const FIXED_FLASH_ATTENTION: bool = true;
+
+pub const CONTEXT_TOKEN_LIMIT: usize = FIXED_CONTEXT_SIZE;
 
 static BACKEND_INIT: Once = Once::new();
 
@@ -263,12 +269,16 @@ impl LlamaContext {
         let cancellation = CancellationFlag::new();
         // SAFETY: The default parameters are valid for this exact bundled llama.cpp revision.
         let mut context_params = unsafe { sys::llama_context_default_params() };
-        context_params.n_ctx = CONTEXT_TOKEN_LIMIT as u32;
-        context_params.n_batch = CONTEXT_TOKEN_LIMIT as u32;
-        context_params.n_ubatch = 64;
+        context_params.n_ctx = FIXED_CONTEXT_SIZE as u32;
+        context_params.n_batch = FIXED_BATCH_SIZE as u32;
+        context_params.n_ubatch = FIXED_MICRO_BATCH_SIZE as u32;
         context_params.n_seq_max = 2;
         context_params.kv_unified = true;
-        context_params.flash_attn_type = sys::LLAMA_FLASH_ATTN_TYPE_ENABLED;
+        context_params.flash_attn_type = if FIXED_FLASH_ATTENTION {
+            sys::LLAMA_FLASH_ATTN_TYPE_ENABLED
+        } else {
+            sys::LLAMA_FLASH_ATTN_TYPE_DISABLED
+        };
         context_params.n_threads = threads;
         context_params.n_threads_batch = threads;
         context_params.no_perf = true;
@@ -284,8 +294,8 @@ impl LlamaContext {
             })?,
         );
         // Fixed Rust-owned batch storage: one token, position, sequence-ID count,
-        // sequence ID and logit slot per context token.
-        let batch = BatchStorage::new(CONTEXT_TOKEN_LIMIT);
+        // sequence ID and logit slot per batch token.
+        let batch = BatchStorage::new(FIXED_BATCH_SIZE);
         Ok(Self {
             batch,
             context,

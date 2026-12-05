@@ -2,14 +2,14 @@ use std::error::Error;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::protocol::envelope::Body;
 use crate::protocol::protocol_error::Code;
@@ -17,6 +17,12 @@ use crate::protocol::response::Payload as ResponsePayload;
 use crate::{Engine, FrameError, PROTOCOL_VERSION, protocol, read_envelope, write_envelope};
 
 static TERMINATING: AtomicBool = AtomicBool::new(false);
+
+/// Upper bound for connection threads carried by one daemon process.
+const MAX_CONNECTIONS: usize = 64;
+const ACCEPT_POLL_TIMEOUT: Duration = Duration::from_millis(100);
+/// Delay after the last disconnect that leaves room for a reconnect or a queued request.
+const CLIENT_IDLE_GRACE: Duration = Duration::from_millis(200);
 
 #[derive(Debug)]
 pub enum ServerError {
@@ -29,7 +35,7 @@ pub enum ServerError {
     UnsafeSocket,
     Socket(io::Error),
     UnsupportedPlatform,
-    WorkerPanicked,
+    WorkerSpawn(io::Error),
 }
 
 impl fmt::Display for ServerError {
@@ -60,7 +66,9 @@ impl fmt::Display for ServerError {
                     "peer credential verification is unsupported on this platform"
                 )
             }
-            Self::WorkerPanicked => write!(formatter, "a daemon connection worker panicked"),
+            Self::WorkerSpawn(error) => {
+                write!(formatter, "could not start a connection worker: {error}")
+            }
         }
     }
 }
@@ -68,7 +76,10 @@ impl fmt::Display for ServerError {
 impl Error for ServerError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::RuntimeDirectory(error) | Self::Lock(error) | Self::Socket(error) => Some(error),
+            Self::RuntimeDirectory(error)
+            | Self::Lock(error)
+            | Self::Socket(error)
+            | Self::WorkerSpawn(error) => Some(error),
             _ => None,
         }
     }
@@ -216,58 +227,104 @@ impl DaemonServer {
         install_signal_handlers();
         let active_clients = Arc::new(AtomicUsize::new(0));
         let mut accepted_client = false;
+        let mut idle_since: Option<Instant> = None;
         let mut workers = Vec::new();
 
         while !TERMINATING.load(Ordering::Acquire) {
             reap_workers(&mut workers);
-            match self.endpoint.listener.accept() {
-                Ok((stream, _)) => {
-                    if let Err(error) = stream.set_nonblocking(false) {
-                        eprintln!("beankey-daemon: could not prepare a client connection: {error}");
-                        continue;
-                    }
-                    match peer_uid(&stream) {
-                        Ok(uid) if uid == self.uid => {}
-                        Ok(_) => continue,
-                        Err(error) => {
-                            eprintln!("beankey-daemon: could not verify a client peer: {error}");
-                            continue;
-                        }
-                    }
-                    accepted_client = true;
-                    active_clients.fetch_add(1, Ordering::AcqRel);
-                    let engine = self.engine.for_connection();
-                    let clients = Arc::clone(&active_clients);
-                    workers.push(thread::spawn(move || {
-                        let _active_client = ActiveClient(clients);
-                        serve_connection(stream, engine);
-                    }));
+            if accepted_client && active_clients.load(Ordering::Acquire) == 0 {
+                let since = *idle_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= CLIENT_IDLE_GRACE {
+                    break;
                 }
+            } else {
+                idle_since = None;
+            }
+            // Poll instead of sleeping so an idle daemon wakes only for a new
+            // connection, a signal, or the shutdown grace deadline.
+            if !wait_for_accept(&self.endpoint.listener, ACCEPT_POLL_TIMEOUT)
+                .map_err(ServerError::Socket)?
+            {
+                continue;
+            }
+            let (stream, _) = match self.endpoint.listener.accept() {
+                Ok(accepted) => accepted,
                 Err(error)
                     if matches!(
                         error.kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::WouldBlock
                     ) =>
                 {
                     // A signal or a client that vanished before being accepted
                     // must not stop the daemon.
+                    continue;
                 }
                 Err(error) if is_descriptor_exhaustion(&error) => {
                     eprintln!("beankey-daemon: accept failed; retrying: {error}");
                     thread::sleep(Duration::from_millis(100));
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if accepted_client && active_clients.load(Ordering::Acquire) == 0 {
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(10));
+                    continue;
                 }
                 Err(error) => return Err(ServerError::Socket(error)),
+            };
+            if active_clients.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+                eprintln!(
+                    "beankey-daemon: closing a connection because {MAX_CONNECTIONS} clients are already connected"
+                );
+                continue;
+            }
+            if let Err(error) = stream.set_nonblocking(false) {
+                eprintln!("beankey-daemon: could not prepare a client connection: {error}");
+                continue;
+            }
+            match peer_uid(&stream) {
+                Ok(uid) if uid == self.uid => {}
+                Ok(_) => continue,
+                Err(error) => {
+                    eprintln!("beankey-daemon: could not verify a client peer: {error}");
+                    continue;
+                }
+            }
+            accepted_client = true;
+            idle_since = None;
+            active_clients.fetch_add(1, Ordering::AcqRel);
+            let engine = self.engine.for_connection();
+            let descriptor = stream.as_raw_fd();
+            engine.watch_connection(move || connection_is_alive(descriptor));
+            let clients = Arc::clone(&active_clients);
+            let spawned = thread::Builder::new()
+                .name("beankey-connection".into())
+                .spawn(move || {
+                    let _active_client = ActiveClient(clients);
+                    serve_connection(stream, engine);
+                });
+            match spawned {
+                Ok(worker) => workers.push(worker),
+                Err(error) => {
+                    // The closure and its stream are dropped, closing the connection.
+                    active_clients.fetch_sub(1, Ordering::AcqRel);
+                    eprintln!(
+                        "beankey-daemon: {}; the connection was closed",
+                        ServerError::WorkerSpawn(error)
+                    );
+                }
             }
         }
 
+        // Stop accepting and remove the socket before draining in-flight requests.
+        drop(self.endpoint);
+        // A SIGTERM/SIGINT must abort a decode that is already running; later
+        // bursts of every connection observe the same shutdown flag.
+        self.engine.cancel_all_zenz_inference();
         for worker in workers {
-            worker.join().map_err(|_| ServerError::WorkerPanicked)?;
+            if worker.join().is_err() {
+                eprintln!("beankey-daemon: a connection worker panicked; continuing");
+            }
+        }
+        // A signal or disconnect can end the daemon with staged learning, so flush it.
+        if let Err(error) = self.engine.commit_learning() {
+            eprintln!("beankey-daemon: learning memory commit failed during shutdown: {error}");
         }
         Ok(())
     }
@@ -421,13 +478,29 @@ fn serve_connection(mut stream: UnixStream, mut engine: Engine) {
         }
     }
     // Dropping this exclusively owned registry disposes every session, including
-    // a successful StartSession whose response could not be written.
+    // a successful StartSession whose response could not be written. Flush the
+    // learning staged by those sessions before the memory handle is dropped.
+    if let Err(error) = engine.commit_learning() {
+        eprintln!(
+            "beankey-daemon: learning memory commit failed after a client disconnected: {error}"
+        );
+    }
+    // Stop inference queued for this connection; other connections keep running.
+    engine.cancel_zenz_inference();
+}
+
+fn wait_for_accept(listener: &UnixListener, timeout: Duration) -> io::Result<bool> {
+    wait_for_ready(listener.as_raw_fd(), timeout)
 }
 
 fn wait_for_readable(stream: &UnixStream, timeout: Duration) -> io::Result<bool> {
+    wait_for_ready(stream.as_raw_fd(), timeout)
+}
+
+fn wait_for_ready(descriptor: RawFd, timeout: Duration) -> io::Result<bool> {
     let timeout = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
     let mut descriptor = libc::pollfd {
-        fd: stream.as_raw_fd(),
+        fd: descriptor,
         events: libc::POLLIN,
         revents: 0,
     };
@@ -445,6 +518,31 @@ fn wait_for_readable(stream: &UnixStream, timeout: Duration) -> io::Result<bool>
             return Err(error);
         }
     }
+}
+
+/// Detects a client that closed its socket while an inference burst was running.
+fn connection_is_alive(descriptor: RawFd) -> bool {
+    let mut byte = [0_u8];
+    // SAFETY: The descriptor belongs to this connection, and MSG_PEEK leaves the
+    // received data in the socket queue for the request loop.
+    let result = unsafe {
+        libc::recv(
+            descriptor,
+            byte.as_mut_ptr().cast(),
+            byte.len(),
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if result > 0 {
+        return true;
+    }
+    if result == 0 {
+        return false;
+    }
+    matches!(
+        io::Error::last_os_error().kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
 }
 
 fn frame_error_envelope(error: FrameError) -> protocol::Envelope {
@@ -962,5 +1060,109 @@ mod tests {
         let (stream, _peer) = UnixStream::pair().unwrap();
 
         assert_eq!(peer_uid(&stream).unwrap(), effective_uid());
+    }
+
+    #[test]
+    fn detects_a_peer_that_closed_its_socket() {
+        let (client, server) = UnixStream::pair().unwrap();
+        assert!(connection_is_alive(server.as_raw_fd()));
+        drop(client);
+        assert!(!connection_is_alive(server.as_raw_fd()));
+    }
+
+    #[test]
+    fn flushes_learning_when_a_client_disconnects_without_end_session() {
+        let _lock = server_state_lock();
+        let state = TempDir::new().unwrap();
+        let template = Engine::open_with_learning(dictionary_root(), state.path()).unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let engine = template.for_connection();
+        let worker = thread::spawn(move || serve_connection(server, engine));
+
+        write_envelope(&mut client, &start_request(1)).unwrap();
+        assert_state(&mut client, 1);
+        write_envelope(
+            &mut client,
+            &request(
+                2,
+                Payload::KeyEvent(protocol::KeyEvent {
+                    action: protocol::UserAction::Input as i32,
+                    input: "はし".into(),
+                    ..Default::default()
+                }),
+            ),
+        )
+        .unwrap();
+        assert_state(&mut client, 2);
+        write_envelope(
+            &mut client,
+            &request(
+                3,
+                Payload::KeyEvent(protocol::KeyEvent {
+                    action: protocol::UserAction::Enter as i32,
+                    ..Default::default()
+                }),
+            ),
+        )
+        .unwrap();
+        assert!(!assert_state(&mut client, 3).commit.is_empty());
+        assert!(!state.path().join("memory.louds").exists());
+
+        // Disconnect without EndSession; the connection worker must flush learning.
+        drop(client);
+        worker.join().unwrap();
+        assert!(state.path().join("memory.louds").exists());
+        let staged = fs::read_dir(state.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.ends_with(".2"))
+            .collect::<Vec<_>>();
+        assert!(staged.is_empty(), "staged files survived: {staged:?}");
+    }
+
+    #[test]
+    fn closes_connections_above_the_configured_limit() {
+        let _lock = server_state_lock();
+        use std::io::Read;
+
+        let runtime = TempDir::new().unwrap();
+        let socket = runtime.path().join("beankey/daemon.sock");
+        let server = DaemonServer::bind(
+            Engine::open(dictionary_root()).unwrap(),
+            runtime.path(),
+            "beankey/daemon.sock",
+        )
+        .unwrap();
+        let worker = thread::spawn(move || server.run().unwrap());
+        let mut clients = Vec::new();
+        for _ in 0..MAX_CONNECTIONS {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write_envelope(&mut stream, &start_request(1)).unwrap();
+            assert_state(&mut stream, 1);
+            clients.push(stream);
+        }
+
+        let mut extra = UnixStream::connect(&socket).unwrap();
+        extra
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut byte = [0_u8; 1];
+        assert_eq!(
+            extra.read(&mut byte).unwrap(),
+            0,
+            "over-capacity connection must be closed instead of served"
+        );
+
+        drop(extra);
+        drop(clients);
+        worker.join().unwrap();
+        assert!(!socket.exists());
+        TERMINATING.store(false, Ordering::Release);
     }
 }

@@ -1,5 +1,5 @@
 #pragma once
-#include "beankey.pb.h"
+#include "protocol.h"
 #import <InputMethodKit/InputMethodKit.h>
 #include <optional>
 

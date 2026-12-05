@@ -1,5 +1,5 @@
 #pragma once
-#include "beankey.pb.h"
+#include "protocol.h"
 #import <Cocoa/Cocoa.h>
 
 namespace beankey::macos {

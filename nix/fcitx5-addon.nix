@@ -27,11 +27,9 @@ pkgs.stdenv.mkDerivation {
     pkgs.cmake
     pkgs.ninja
     pkgs.pkg-config
-    pkgs.protobuf
   ];
   buildInputs = [
     pkgs.fcitx5
-    pkgs.protobuf
   ];
   configurePhase = ''
     runHook preConfigure

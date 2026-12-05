@@ -13,7 +13,7 @@
 #include <thread>
 #include <unordered_set>
 
-#include "beankey.pb.h"
+#include "protocol.h"
 #include "client.h"
 
 namespace fcitx {

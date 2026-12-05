@@ -48,9 +48,6 @@ let
       pkgs.protobuf
       pkgs.rustPlatform.bindgenHook
     ];
-    buildInputs = [
-      pkgs.protobuf
-    ];
     # Mirror the CMake Daemon install rules so the executable keeps resolving
     # its assets through current_exe().canonicalize()/../share/beankey. Only
     # the repository assets are installed here; the Zenzai model and the typo
@@ -98,10 +95,6 @@ let
       pkgs.cmake
       pkgs.ninja
       pkgs.pkg-config
-      pkgs.protobuf
-    ];
-    buildInputs = [
-      pkgs.protobuf
     ];
     configurePhase = ''
       runHook preConfigure

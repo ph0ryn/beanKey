@@ -32,7 +32,7 @@
 #include <utility>
 #include <vector>
 
-#include "beankey.pb.h"
+#include "protocol.h"
 
 namespace {
 

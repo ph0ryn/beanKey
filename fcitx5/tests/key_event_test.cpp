@@ -10,7 +10,7 @@
 #include <string_view>
 #include <utility>
 
-#include "beankey.pb.h"
+#include "protocol.h"
 
 namespace {
 

@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <string>
 
-#include "beankey.pb.h"
+#include "protocol.h"
 
 namespace beankey {
 namespace {

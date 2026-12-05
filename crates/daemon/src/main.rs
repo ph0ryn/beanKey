@@ -2,7 +2,7 @@ use std::error::Error;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use beankey_daemon::{DaemonConfig, DaemonServer, Engine, ServerError};
+use beankey_daemon::{DaemonConfig, DaemonRuntime, DaemonServer, ServerError};
 
 fn main() {
     if let Err(error) = run() {
@@ -35,8 +35,8 @@ fn serve(arguments: DaemonArguments) -> Result<(), Box<dyn Error>> {
         .parent()
         .ok_or("daemon executable has no parent directory")?
         .join("../share/beankey");
-    let engine = Engine::open_with_config(&config, assets, arguments.learning_directory)?;
-    reservation.bind(engine)?.run()?;
+    let runtime = DaemonRuntime::open_with_config(&config, assets, arguments.learning_directory)?;
+    reservation.bind(runtime)?.run()?;
     Ok(())
 }
 

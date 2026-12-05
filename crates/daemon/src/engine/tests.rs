@@ -458,7 +458,7 @@ fn prediction_capacity_discards_partial_neural_cache_and_retries() {
             ConverterInputStyle::Direct,
             &engine.resources.tables,
         );
-        session.input_mode = InputMode::Composing;
+        session.input_mode = InputMode::Composing(Default::default());
         assert!(
             session
                 .conversion
@@ -597,15 +597,14 @@ fn explicit_typo_capacity_preserves_input_clears_stale_results_and_retries() {
         .sessions
         .get_mut("typo-capacity")
         .unwrap()
-        .typo_corrections
-        .push(beankey_converter::LmTypoCandidate {
+        .begin_typo_correction(vec![beankey_converter::LmTypoCandidate {
             corrected_input: "stale".into(),
             converted_text: "stale".into(),
             score: 0.0,
             lm_score: 0.0,
             channel_cost: 0.0,
             prominence: 0.0,
-        });
+        }]);
     // Capacity exhaustion produces an empty correction list, which must leave
     // the normal composition presented exactly as before.
     failure.store(1, Ordering::SeqCst);
@@ -622,7 +621,7 @@ fn explicit_typo_capacity_preserves_input_clears_stale_results_and_retries() {
     );
     let session = &engine.sessions["typo-capacity"];
     assert_eq!(session.conversion.composing().surface(), "かな");
-    assert!(session.typo_corrections.is_empty());
+    assert!(session.typo_overlay.is_none());
     let before = calls.load(Ordering::SeqCst);
     failure.store(0, Ordering::SeqCst);
     let typo = reply(engine.handle(request(
@@ -1049,7 +1048,7 @@ fn keeps_the_committed_text_when_remainder_reconversion_fails() {
     assert!(committed.reset);
     let session = &engine.sessions["commit-remainder-failure"];
     assert!(session.conversion.composing().is_empty());
-    assert_eq!(session.input_mode, InputMode::None);
+    assert_eq!(session.input_mode.kind(), ModeKind::None);
     assert!(session.display_candidates.is_empty());
 }
 
@@ -1093,6 +1092,8 @@ fn uses_the_configured_keyboard_language_for_unspecified_sessions() {
             input_style: InputStyleConfig::Direct,
             keyboard_language: KeyboardLanguageConfig::Greek,
             foreign_prediction: PredictionConfig::Automatic,
+            // Expose the candidate list rather than the hidden live-conversion window.
+            live_conversion: false,
             ..Default::default()
         })
         .unwrap();
@@ -1120,7 +1121,8 @@ fn uses_the_configured_keyboard_language_for_unspecified_sessions() {
         state
             .candidates
             .iter()
-            .any(|candidate| candidate.text == "καλά")
+            .any(|candidate| candidate.text == "καλά"),
+        "{state:?}"
     );
 }
 
@@ -1326,12 +1328,14 @@ fn exposes_lm_typo_candidates_through_the_daemon_state() {
     )))
     .expect_err("an out-of-range correction must be rejected");
     assert_eq!(invalid.code, Code::InvalidPayload as i32);
-    let stale = reply(engine.handle(request(
+    // A validation failure must not discard the modal typo list.
+    let preserved = reply(engine.handle(request(
         5,
         Payload::SelectCandidate(protocol::SelectCandidate { index: 0 }),
     )))
-    .expect_err("selection after a reset must not revive the old list");
-    assert_eq!(stale.code, Code::InvalidPayload as i32);
+    .expect("an out-of-range index must preserve the typo list");
+    assert_eq!(preserved.commit, expected_commit);
+    assert!(preserved.reset);
 
     engine.handle(request(
         6,
@@ -1411,6 +1415,7 @@ fn typo_mode_navigates_clamps_and_falls_back_to_normal_input() {
             ]);
         make_state(
             &engine.sessions["typo-navigation"],
+            &engine.resources,
             true,
             String::new(),
             false,
@@ -1553,10 +1558,10 @@ fn empty_typo_list_keeps_the_normal_state() {
     );
     assert_eq!(state.preedit, "かな");
     assert_eq!(
-        engine.sessions["empty-typo"].input_mode,
-        InputMode::Composing
+        engine.sessions["empty-typo"].input_mode.kind(),
+        ModeKind::Composing
     );
-    assert!(engine.sessions["empty-typo"].typo_corrections.is_empty());
+    assert!(engine.sessions["empty-typo"].typo_overlay.is_none());
 }
 
 #[test]
@@ -1675,7 +1680,7 @@ fn end_session_commits_the_highlighted_selection_from_typo_mode() {
     );
 
     let session = engine.sessions.get_mut("typo-end").unwrap();
-    assert_eq!(session.input_mode, InputMode::Selecting);
+    assert_eq!(session.input_mode.kind(), ModeKind::Selecting);
     let mut candidate = session.display_candidates[0].candidate.clone();
     candidate.text = "司会".into();
     session.display_candidates = vec![DisplayCandidate {
@@ -1683,10 +1688,10 @@ fn end_session_commits_the_highlighted_selection_from_typo_mode() {
         remainder: "です".into(),
         annotation: String::new(),
     }];
-    session.selected_candidate = 0;
+    session.set_selected_candidate(0);
     session.begin_typo_correction(vec![typo_candidate(0)]);
-    assert_eq!(session.typo_return_mode, InputMode::Selecting);
-    assert_eq!(session.input_mode, InputMode::TypoCorrection);
+    assert_eq!(session.mode(), ModeKind::Selecting);
+    assert!(session.typo_overlay.is_some());
 
     let state = reply(engine.handle(request(
         4,
@@ -1762,4 +1767,274 @@ fn end_session_preserves_the_commit_when_the_learning_flush_fails() {
     assert_eq!(state.commit, "ねこ");
     assert!(state.consumed);
     assert!(!engine.sessions.contains_key("learning-flush"));
+}
+
+#[test]
+fn every_commit_path_stages_learning_for_the_presented_candidate() {
+    #[derive(Clone, Copy, Debug)]
+    enum CommitPath {
+        ImplicitInput,
+        DigitZero,
+        CommitComposition,
+        EndSession,
+    }
+
+    for path in [
+        CommitPath::ImplicitInput,
+        CommitPath::DigitZero,
+        CommitPath::CommitComposition,
+        CommitPath::EndSession,
+    ] {
+        let state = tempfile::tempdir().unwrap();
+        let mut engine = Engine::open_with_learning(dictionary_root(), state.path()).unwrap();
+        resources_mut(&mut engine).default_input_style = beankey_converter::InputStyle::Direct;
+        let mut request_id = 0;
+        let mut send = |engine: &mut Engine, payload| {
+            request_id += 1;
+            reply(engine.handle(envelope(request_id, "learning-commit-path", payload)))
+                .expect("unexpected response")
+        };
+        send(
+            &mut engine,
+            Payload::StartSession(protocol::StartSession::default()),
+        );
+        send(
+            &mut engine,
+            Payload::KeyEvent(protocol::KeyEvent {
+                action: protocol::UserAction::Input as i32,
+                input: "しかい".into(),
+                ..Default::default()
+            }),
+        );
+        // Space previews the first candidate without live conversion.
+        send(
+            &mut engine,
+            Payload::KeyEvent(protocol::KeyEvent {
+                action: protocol::UserAction::Space as i32,
+                ..Default::default()
+            }),
+        );
+        let committed = match path {
+            CommitPath::ImplicitInput => send(
+                &mut engine,
+                Payload::KeyEvent(protocol::KeyEvent {
+                    action: protocol::UserAction::Input as i32,
+                    input: "a".into(),
+                    ..Default::default()
+                }),
+            ),
+            CommitPath::DigitZero => {
+                send(
+                    &mut engine,
+                    Payload::KeyEvent(protocol::KeyEvent {
+                        action: protocol::UserAction::Space as i32,
+                        ..Default::default()
+                    }),
+                );
+                send(
+                    &mut engine,
+                    Payload::KeyEvent(protocol::KeyEvent {
+                        action: protocol::UserAction::Input as i32,
+                        input: "0".into(),
+                        ..Default::default()
+                    }),
+                )
+            }
+            CommitPath::CommitComposition => send(
+                &mut engine,
+                Payload::CommitComposition(protocol::CommitComposition {}),
+            ),
+            CommitPath::EndSession => send(
+                &mut engine,
+                Payload::EndSession(protocol::EndSession {
+                    commit_composition: true,
+                }),
+            ),
+        };
+        assert!(
+            !committed.commit.is_empty(),
+            "the commit path must produce the presented text: {path:?}"
+        );
+        if matches!(path, CommitPath::EndSession) {
+            assert!(
+                state.path().join("memory.louds").exists(),
+                "EndSession must flush the selection staged by its commit"
+            );
+        } else {
+            assert!(
+                engine.commit_learning().unwrap(),
+                "the commit path must stage a learning record"
+            );
+        }
+    }
+}
+
+#[test]
+fn typo_overlay_keeps_the_underlying_selection_presentation() {
+    let mut engine = Engine::open(dictionary_root()).unwrap();
+    resources_mut(&mut engine).default_input_style = beankey_converter::InputStyle::Direct;
+    let mut request_id = 0;
+    let mut send = |engine: &mut Engine, payload| {
+        request_id += 1;
+        reply(engine.handle(envelope(request_id, "typo-overlay", payload)))
+            .expect("unexpected response")
+    };
+    send(
+        &mut engine,
+        Payload::StartSession(protocol::StartSession::default()),
+    );
+    for input in ["しかい", "", ""] {
+        send(
+            &mut engine,
+            Payload::KeyEvent(protocol::KeyEvent {
+                action: if input.is_empty() {
+                    protocol::UserAction::Space as i32
+                } else {
+                    protocol::UserAction::Input as i32
+                },
+                input: input.into(),
+                ..Default::default()
+            }),
+        );
+    }
+    let selecting = send(
+        &mut engine,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Space as i32,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(
+        selecting.input_state,
+        protocol::InputState::Selecting as i32
+    );
+    assert!(!selecting.preedit.is_empty());
+
+    let session = engine.sessions.get_mut("typo-overlay").unwrap();
+    session.begin_typo_correction(vec![typo_candidate(0)]);
+    // Navigation is handled while the overlay is active and must still present
+    // the selected row of the underlying Selecting mode.
+    let overlay = send(
+        &mut engine,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Down as i32,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(
+        overlay.input_state,
+        protocol::InputState::TypoCorrection as i32
+    );
+    assert_eq!(overlay.preedit, selecting.preedit);
+
+    let escaped = send(
+        &mut engine,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Escape as i32,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(escaped.input_state, protocol::InputState::Selecting as i32);
+    assert_eq!(escaped.preedit, selecting.preedit);
+    assert_eq!(escaped.selected_candidate, selecting.selected_candidate);
+    let session = &engine.sessions["typo-overlay"];
+    assert_eq!(session.mode(), ModeKind::Selecting);
+    assert!(session.typo_overlay.is_none());
+}
+
+#[test]
+fn validation_errors_keep_the_editing_session() {
+    let mut engine = Engine::open(dictionary_root()).unwrap();
+    resources_mut(&mut engine).default_input_style = beankey_converter::InputStyle::Direct;
+    let mut request_id = 0;
+    let mut send = |engine: &mut Engine, payload| {
+        request_id += 1;
+        reply(engine.handle(envelope(request_id, "validation", payload)))
+    };
+    let _ = send(
+        &mut engine,
+        Payload::StartSession(protocol::StartSession::default()),
+    );
+    let composing = send(
+        &mut engine,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            input: "かな".into(),
+            ..Default::default()
+        }),
+    )
+    .expect("input must compose");
+
+    // LM typo correction is disabled by default: the request is invalid, but
+    // the composition itself is untouched.
+    let disabled = send(
+        &mut engine,
+        Payload::RequestTypoCorrections(protocol::RequestTypoCorrections {}),
+    )
+    .expect_err("disabled typo correction must be rejected");
+    assert_eq!(disabled.code, Code::InvalidPayload as i32);
+    assert_eq!(engine.sessions["validation"].mode(), ModeKind::Composing);
+    assert_eq!(
+        engine.sessions["validation"]
+            .conversion
+            .composing()
+            .surface(),
+        "かな"
+    );
+
+    // Out-of-range candidate operations are validation failures too.
+    let out_of_range = engine.sessions["validation"].display_candidates.len() as u32;
+    for payload in [
+        Payload::SelectCandidate(protocol::SelectCandidate {
+            index: out_of_range,
+        }),
+        Payload::ForgetCandidate(protocol::ForgetCandidate {
+            index: out_of_range,
+        }),
+    ] {
+        let invalid = send(&mut engine, payload).expect_err("out-of-range index must fail");
+        assert_eq!(invalid.code, Code::InvalidPayload as i32);
+        assert_eq!(engine.sessions["validation"].mode(), ModeKind::Composing);
+    }
+
+    let continued = send(
+        &mut engine,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Input as i32,
+            input: "あ".into(),
+            ..Default::default()
+        }),
+    )
+    .expect("the composition must continue after validation errors");
+    assert_eq!(continued.preedit, format!("{}あ", composing.preedit));
+}
+
+#[test]
+fn selecting_mode_without_candidates_reports_no_selection() {
+    let mut engine = Engine::open(dictionary_root()).unwrap();
+    reply(engine.handle(envelope(
+        1,
+        "empty-selecting",
+        Payload::StartSession(protocol::StartSession::default()),
+    )))
+    .expect("session start");
+    let session = engine.sessions.get_mut("empty-selecting").unwrap();
+    session.input_mode = InputMode::Selecting(Default::default());
+    session.display_candidates.clear();
+    let state = make_state(session, &engine.resources, true, String::new(), false);
+    assert_eq!(state.selected_candidate, -1);
+    assert!(state.candidates.is_empty());
+
+    // Navigation over an empty list must not panic or invent a selection.
+    let down = reply(engine.handle(envelope(
+        2,
+        "empty-selecting",
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Down as i32,
+            ..Default::default()
+        }),
+    )))
+    .expect("Down must tolerate an empty candidate list");
+    assert_eq!(down.selected_candidate, -1);
+    assert!(down.candidates.is_empty());
 }

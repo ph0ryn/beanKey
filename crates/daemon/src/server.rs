@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use crate::protocol::envelope::Body;
 use crate::protocol::protocol_error::Code;
 use crate::protocol::response::Payload as ResponsePayload;
-use crate::{Engine, FrameError, PROTOCOL_VERSION, protocol, read_envelope, write_envelope};
+use crate::{
+    DaemonRuntime, Engine, FrameError, PROTOCOL_VERSION, protocol, read_envelope, write_envelope,
+};
 
 static TERMINATING: AtomicBool = AtomicBool::new(false);
 
@@ -168,12 +170,12 @@ pub struct DaemonServerReservation {
 }
 
 impl DaemonServerReservation {
-    /// Publishes the listener only once the engine is ready, retaining the same lock.
-    pub fn bind(self, engine: Engine) -> Result<DaemonServer, ServerError> {
+    /// Publishes the listener only once the runtime is ready, retaining the same lock.
+    pub fn bind(self, runtime: DaemonRuntime) -> Result<DaemonServer, ServerError> {
         let uid = self.uid;
         Ok(DaemonServer {
             endpoint: RuntimeEndpoint::bind(self)?,
-            engine,
+            runtime,
             uid,
         })
     }
@@ -181,7 +183,7 @@ impl DaemonServerReservation {
 
 pub struct DaemonServer {
     endpoint: RuntimeEndpoint,
-    engine: Engine,
+    runtime: DaemonRuntime,
     uid: u32,
 }
 
@@ -214,11 +216,11 @@ impl DaemonServer {
     }
 
     pub fn bind(
-        engine: Engine,
+        runtime: DaemonRuntime,
         runtime_root: impl AsRef<Path>,
         relative_socket: impl AsRef<Path>,
     ) -> Result<Self, ServerError> {
-        Self::reserve(runtime_root, relative_socket)?.bind(engine)
+        Self::reserve(runtime_root, relative_socket)?.bind(runtime)
     }
 
     pub fn run(self) -> Result<(), ServerError> {
@@ -289,7 +291,7 @@ impl DaemonServer {
             accepted_client = true;
             idle_since = None;
             active_clients.fetch_add(1, Ordering::AcqRel);
-            let engine = self.engine.for_connection();
+            let engine = self.runtime.for_connection();
             let descriptor = stream.as_raw_fd();
             engine.watch_connection(move || connection_is_alive(descriptor));
             let clients = Arc::clone(&active_clients);
@@ -316,14 +318,14 @@ impl DaemonServer {
         drop(self.endpoint);
         // A SIGTERM/SIGINT must abort a decode that is already running; later
         // bursts of every connection observe the same shutdown flag.
-        self.engine.cancel_all_zenz_inference();
+        self.runtime.cancel_all_zenz_inference();
         for worker in workers {
             if worker.join().is_err() {
                 eprintln!("beankey-daemon: a connection worker panicked; continuing");
             }
         }
         // A signal or disconnect can end the daemon with staged learning, so flush it.
-        if let Err(error) = self.engine.commit_learning() {
+        if let Err(error) = self.runtime.commit_learning() {
             eprintln!("beankey-daemon: learning memory commit failed during shutdown: {error}");
         }
         Ok(())
@@ -738,7 +740,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let template = Engine::open_with_zenz_model(
+        let template = DaemonRuntime::open_with_zenz_model(
             dictionary_root(),
             Box::new(BlockingModel {
                 entered: entered_tx,
@@ -883,7 +885,7 @@ mod tests {
         let _lock = server_state_lock();
         use std::io::{Read, Write};
 
-        let template = Engine::open(dictionary_root()).unwrap();
+        let template = DaemonRuntime::open(dictionary_root()).unwrap();
         let (mut bad, server_bad) = UnixStream::pair().unwrap();
         let (mut healthy, server_healthy) = UnixStream::pair().unwrap();
         bad.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -922,7 +924,7 @@ mod tests {
     #[test]
     fn reaps_a_panicked_worker_and_keeps_serving_later_clients() {
         let _lock = server_state_lock();
-        let template = Engine::open(dictionary_root()).unwrap();
+        let template = DaemonRuntime::open(dictionary_root()).unwrap();
         let panicked = thread::spawn(|| panic!("synthetic connection worker panic"));
         while !panicked.is_finished() {
             thread::yield_now();
@@ -950,7 +952,7 @@ mod tests {
         let root = TempDir::new().unwrap();
         let socket = root.path().join("beankey/daemon.sock");
         let server = DaemonServer::bind(
-            Engine::open(dictionary_root()).unwrap(),
+            DaemonRuntime::open(dictionary_root()).unwrap(),
             root.path(),
             "beankey/daemon.sock",
         )
@@ -1047,9 +1049,9 @@ mod tests {
     #[test]
     fn rejects_socket_paths_outside_the_canonical_runtime_location() {
         let root = TempDir::new().unwrap();
-        let engine = Engine::open(dictionary_root()).unwrap();
+        let runtime = DaemonRuntime::open(dictionary_root()).unwrap();
         assert!(matches!(
-            DaemonServer::bind(engine, root.path(), "../daemon.sock"),
+            DaemonServer::bind(runtime, root.path(), "../daemon.sock"),
             Err(ServerError::InvalidSocketPath)
         ));
     }
@@ -1074,7 +1076,7 @@ mod tests {
     fn flushes_learning_when_a_client_disconnects_without_end_session() {
         let _lock = server_state_lock();
         let state = TempDir::new().unwrap();
-        let template = Engine::open_with_learning(dictionary_root(), state.path()).unwrap();
+        let template = DaemonRuntime::open_with_learning(dictionary_root(), state.path()).unwrap();
         let (mut client, server) = UnixStream::pair().unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1131,7 +1133,7 @@ mod tests {
         let runtime = TempDir::new().unwrap();
         let socket = runtime.path().join("beankey/daemon.sock");
         let server = DaemonServer::bind(
-            Engine::open(dictionary_root()).unwrap(),
+            DaemonRuntime::open(dictionary_root()).unwrap(),
             runtime.path(),
             "beankey/daemon.sock",
         )

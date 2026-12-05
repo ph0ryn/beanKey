@@ -22,7 +22,7 @@ pub use config::{
     PersonalizationConfig, PredictionConfig, PunctuationStyleConfig, TypoCorrectionConfig,
     TypoNGramConfig, ZenzConfig,
 };
-pub use engine::{ConversionResourceError, Engine, EngineOpenError};
+pub use engine::{ConversionResourceError, DaemonRuntime, Engine, EngineOpenError};
 pub use server::{DaemonServer, DaemonServerReservation, ServerError};
 pub use zenz::{DEFAULT_INFERENCE_LIMIT, LlamaModel, ZenzConversionError};
 

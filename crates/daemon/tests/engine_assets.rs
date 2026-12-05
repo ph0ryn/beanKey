@@ -1340,7 +1340,18 @@ fn uses_the_configured_input_style_when_the_addon_does_not_override_it() {
         protocol::CandidateWindow::Hidden as i32
     );
     assert!(
-        converted
+        converted.candidates.is_empty(),
+        "a hidden candidate window must not serialize candidates"
+    );
+    let selecting = response(engine.handle(envelope(
+        3,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Space as i32,
+            ..Default::default()
+        }),
+    )));
+    assert!(
+        selecting
             .candidates
             .iter()
             .any(|candidate| candidate.text == "司会")
@@ -1579,6 +1590,7 @@ fn uses_a_json_user_dictionary_with_a_named_custom_input_table() {
             input_style: beankey_daemon::InputStyleConfig::Custom,
             custom_input_table: Some("greeting".into()),
             custom_input_tables: BTreeMap::from([("greeting".into(), input_table)]),
+            live_conversion: false,
             ..Default::default()
         },
     )
@@ -1602,7 +1614,7 @@ fn uses_a_json_user_dictionary_with_a_named_custom_input_table() {
     assert_ne!(converted.preedit, "qq");
     assert_eq!(
         converted.candidate_window,
-        protocol::CandidateWindow::Hidden as i32
+        protocol::CandidateWindow::Preview as i32
     );
     assert!(
         converted
@@ -1719,7 +1731,14 @@ fn applies_conversion_options_and_displays_live_conversion() {
         converted.preedit_cursor as usize,
         converted.preedit.chars().count()
     );
-    assert!(converted.candidates.len() >= 3);
+    assert_eq!(
+        converted.candidate_window,
+        protocol::CandidateWindow::Hidden as i32
+    );
+    assert!(
+        converted.candidates.is_empty(),
+        "a hidden candidate window must not serialize candidates"
+    );
     let committed = response(engine.handle(envelope(
         3,
         Payload::KeyEvent(protocol::KeyEvent {
@@ -1741,8 +1760,22 @@ fn applies_conversion_options_and_displays_live_conversion() {
             ..Default::default()
         }),
     )));
+    assert_eq!(
+        representations.candidate_window,
+        protocol::CandidateWindow::Hidden as i32
+    );
+    assert!(representations.candidates.is_empty());
+    // Starting selection exposes the configured candidate depth again.
+    let selecting = response(engine.handle(envelope(
+        6,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Space as i32,
+            ..Default::default()
+        }),
+    )));
+    assert!(selecting.candidates.len() >= 3);
     assert!(
-        representations
+        selecting
             .candidates
             .iter()
             .any(|candidate| candidate.text == "ＡＢＣ")

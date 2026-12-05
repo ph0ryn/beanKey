@@ -11,7 +11,7 @@ use beankey_daemon::protocol::protocol_error::Code;
 use beankey_daemon::protocol::request::Payload;
 use beankey_daemon::protocol::response::Payload as ResponsePayload;
 use beankey_daemon::{
-    DaemonServer, Engine, PROTOCOL_VERSION, protocol, read_envelope, write_envelope,
+    DaemonRuntime, DaemonServer, PROTOCOL_VERSION, protocol, read_envelope, write_envelope,
 };
 use prost::Message;
 use tempfile::TempDir;
@@ -50,7 +50,7 @@ fn serves_isolated_connections_and_exits_after_the_last_disconnect() {
     let runtime = TempDir::new().unwrap();
     let socket = runtime.path().join("beankey/daemon.sock");
     let server = DaemonServer::bind(
-        Engine::open(dictionary_root()).unwrap(),
+        DaemonRuntime::open(dictionary_root()).unwrap(),
         runtime.path(),
         "beankey/daemon.sock",
     )
@@ -106,7 +106,7 @@ fn duplicate_launch_checks_the_lock_before_opening_resources() {
     let runtime = TempDir::new().unwrap();
     let socket = runtime.path().join("beankey/daemon.sock");
     let owner = DaemonServer::bind(
-        Engine::open(dictionary_root()).unwrap(),
+        DaemonRuntime::open(dictionary_root()).unwrap(),
         runtime.path(),
         "beankey/daemon.sock",
     )
@@ -164,7 +164,7 @@ fn rejects_a_v1_envelope_with_an_unsupported_version_error() {
     let runtime = TempDir::new().unwrap();
     let socket = runtime.path().join("beankey/daemon.sock");
     let server = DaemonServer::bind(
-        Engine::open(dictionary_root()).unwrap(),
+        DaemonRuntime::open(dictionary_root()).unwrap(),
         runtime.path(),
         "beankey/daemon.sock",
     )

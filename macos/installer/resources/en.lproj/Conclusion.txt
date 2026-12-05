@@ -1,0 +1,1 @@
+Log out of macOS and log back in. Open System Settings → Keyboard → Text Input → Edit, click +, and add beanKey under Japanese. Then select beanKey from the input menu in the menu bar.

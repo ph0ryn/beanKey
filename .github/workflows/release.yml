@@ -83,12 +83,12 @@ jobs:
         run: |
           bash scripts/package-macos.sh \
             aarch64 \
-            dist/beankey-macos-aarch64.tar.gz
-      - name: Upload macOS release archive
+            dist/beankey-macos-aarch64.pkg
+      - name: Upload macOS installer package
         uses: actions/upload-artifact@v4.6.2
         with:
           name: beankey-macos-aarch64
-          path: dist/beankey-macos-aarch64.tar.gz
+          path: dist/beankey-macos-aarch64.pkg
           if-no-files-found: error
 
   draft-release:
@@ -108,7 +108,7 @@ jobs:
           args: --current --strip header --skip-commit ${{ github.sha }}
         env:
           OUTPUT: release/notes.md
-      - name: Download release archives
+      - name: Download release artifacts
         uses: actions/download-artifact@v4.3.0
         with:
           path: dist
@@ -121,4 +121,4 @@ jobs:
           files: |
             dist/beankey-linux-x86_64.tar.gz
             dist/beankey-linux-aarch64.tar.gz
-            dist/beankey-macos-aarch64.tar.gz
+            dist/beankey-macos-aarch64.pkg

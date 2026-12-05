@@ -73,13 +73,13 @@ nix develop --command sh -c '
 '
 ```
 
-### リリースアーカイブのビルド（非 Nix）
+### リリース配布物のビルド（非 Nix）
 
-`protoc` を用意した環境で、リリースアーカイブを生成します。Linux の Release ワークフローは Ubuntu 26.04 標準の `libfcitx5core-dev` を使います。
+`protoc` を用意した環境で、Linux 用は tar.gz、macOS 用は未署名・未公証の Installer パッケージを生成します。Linux の Release ワークフローは Ubuntu 26.04 標準の `libfcitx5core-dev` を使います。
 
 ```sh
 bash scripts/package-linux.sh x86_64 dist/beankey-linux-x86_64.tar.gz       # Linux
-bash scripts/package-macos.sh aarch64 dist/beankey-macos-aarch64.tar.gz     # macOS
+bash scripts/package-macos.sh aarch64 dist/beankey-macos-aarch64.pkg        # macOS
 ```
 
 パッケージングスクリプトは CTest の合格に加え、Linux では `ldd` による外部 `libprotobuf`/`libabsl` 非依存、macOS では `otool -L` によるシステムライブラリ・フレームワーク以外への非依存を検証します。

@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<installer-gui-script minSpecVersion="2">
+  <title>beanKey</title>
+  <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+  <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>
+  <conclusion file="Conclusion.txt"/>
+  <choices-outline>
+    <line choice="beanKey"/>
+  </choices-outline>
+  <choice id="beanKey" visible="false">
+    <pkg-ref id="org.ph0ryn.inputmethod.beanKey"/>
+  </choice>
+  <pkg-ref id="org.ph0ryn.inputmethod.beanKey">beanKey.pkg</pkg-ref>
+</installer-gui-script>

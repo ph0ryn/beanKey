@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Packages beanKey for macOS (beanKey.app with bundled daemon, CLI, fixed assets,
-# licenses, and standalone installer) into a .tar.gz archive.
+# Builds an unsigned macOS Installer package.
 #
-# Usage: scripts/package-macos.sh <arch> <output-tarball>
+# Usage: scripts/package-macos.sh <arch> <output-pkg>
 
 if [ "$#" -ne 2 ]; then
-  echo "Usage: $0 <arch> <output-tarball>" >&2
+  echo "Usage: $0 <arch> <output-pkg>" >&2
   exit 2
 fi
 
@@ -34,16 +33,13 @@ cmake "${CMAKE_ARGS[@]}"
 cmake --build "$BUILD_DIR" --parallel "$JOBS"
 ctest --test-dir "$BUILD_DIR" --output-on-failure
 
-PKG_NAME="beankey-macos-${ARCH}"
-PKG_ROOT="${STAGE_DIR}/${PKG_NAME}"
-mkdir -p "$PKG_ROOT" "$(dirname -- "$OUT")"
+mkdir -p "$(dirname -- "$OUT")"
 
-cmake --install "$BUILD_DIR" --component Frontend --prefix "$PKG_ROOT"
-install -m 0755 \
-  "${PKG_ROOT}/Library/Input Methods/beanKey.app/Contents/Resources/beankey/bin/beankey" \
-  "${PKG_ROOT}/bin/beankey"
-install -m 0644 "${REPO_ROOT}/LICENSE" "${PKG_ROOT}/LICENSE"
-install -m 0644 "${REPO_ROOT}/THIRD_PARTY_NOTICES.txt" "${PKG_ROOT}/THIRD_PARTY_NOTICES.txt"
+INSTALL_ROOT="$STAGE_DIR/frontend"
+cmake --install "$BUILD_DIR" --component Frontend --prefix "$INSTALL_ROOT"
+APP_ROOT="$INSTALL_ROOT/Library/Input Methods"
+APP="$APP_ROOT/beanKey.app"
+RUNTIME_BIN="$APP/Contents/Resources/beankey/bin"
 
 verify_system_dylibs_only() {
   local binary="$1"
@@ -57,10 +53,25 @@ verify_system_dylibs_only() {
   fi
 }
 
-verify_system_dylibs_only "${PKG_ROOT}/Library/Input Methods/beanKey.app/Contents/MacOS/beanKey"
-verify_system_dylibs_only "${PKG_ROOT}/Library/Input Methods/beanKey.app/Contents/Resources/beankey/bin/beankey-daemon"
-verify_system_dylibs_only "${PKG_ROOT}/Library/Input Methods/beanKey.app/Contents/Resources/beankey/bin/beankey"
-verify_system_dylibs_only "${PKG_ROOT}/bin/beankey-register-input-method"
+verify_system_dylibs_only "$APP/Contents/MacOS/beanKey"
+verify_system_dylibs_only "$RUNTIME_BIN/beankey-daemon"
+verify_system_dylibs_only "$RUNTIME_BIN/beankey"
 
-COPYFILE_DISABLE=1 tar -C "$STAGE_DIR" -czf "$OUT" "$PKG_NAME"
+# The installed Apple Silicon executables need local code signatures.
+codesign --force --sign - "$RUNTIME_BIN/beankey-daemon"
+codesign --force --sign - "$RUNTIME_BIN/beankey"
+codesign --force --sign - "$APP"
+codesign --verify --deep --strict "$APP"
+
+COMPONENT_PLIST="$STAGE_DIR/component.plist"
+pkgbuild --analyze --root "$APP_ROOT" "$COMPONENT_PLIST"
+plutil -replace 0.BundleIsRelocatable -bool NO "$COMPONENT_PLIST"
+VERSION="$(plutil -extract CFBundleVersion raw -o - "$APP/Contents/Info.plist")"
+pkgbuild --root "$APP_ROOT" --component-plist "$COMPONENT_PLIST" \
+  --install-location '/Library/Input Methods' \
+  --identifier org.ph0ryn.inputmethod.beanKey --version "$VERSION" \
+  "$STAGE_DIR/beanKey.pkg"
+productbuild --distribution "$REPO_ROOT/macos/installer/distribution.xml" \
+  --package-path "$STAGE_DIR" --resources "$REPO_ROOT/macos/installer/resources" \
+  "$OUT"
 ls -lh "$OUT"

@@ -104,6 +104,7 @@ Fcitx5 プロセスへロードするのは薄い C++20 アドオンだけです
 - macOS のフロントエンドは app bundle 内の `Contents/Resources/beankey/bin/beankey` から CLI を起動してモデルを取得させ、デーモンへは `~/Library/Application Support/beanKey/models` を `--models-directory` で渡します。取得は入力メニューの「Zenzai モデルをセットアップ…」「入力訂正モデルをセットアップ…」から利用者が選んだときだけ実行します。
 - Home Manager module は [macOS の設定パス](configuration.md#最小設定と配置) に生成 TOML を配置し、activation で `beankey-install` を実行します。パッケージや設定の変更時には起動中の旧 `beanKey` / `beankey-daemon` プロセスを停止します。
 - 単体インストーラ（`beankey-install`）は `~/Library/Input Methods/beanKey.app` へ実体をコピーしてアドホック署名し、公開 TIS API で入力ソースとして登録します。設定ファイルもリンクもない場合だけコメントのみの空設定ファイルを生成します。
+- 非 Nix のリリースは macOS 標準の Installer パッケージ（`.pkg`）として配布します。インストール先は現在のユーザーの `~/Library/Input Methods/beanKey.app` です。ビルド時にアプリをアドホック署名し、ログイン時に macOS が入力ソースを認識します。
 - Nix ビルドの単体インストールでは、外部動的ライブラリの GC 削除を防ぐため `~/Library/Application Support/beanKey/package` に間接 GC root を作成します。
 - 学習データは `~/Library/Application Support/beanKey/learning`、起動ログは `~/Library/Logs/beanKey/daemon.log` に保存します。
 

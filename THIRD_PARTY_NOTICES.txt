@@ -2,11 +2,11 @@ beanKey THIRD-PARTY NOTICES
 ==========================
 
 This file serves two purposes. It records the third-party attribution and
-license evidence for the directly packaged dictionary, emoji dictionary,
-English and Greek Hunspell dictionaries, GGUF and input n-gram models and
-tokenizer data. It is also the distribution point for the license texts and
-notices of the statically linked llama-cpp-sys-2, its bundled llama.cpp and
-rsmarisa.
+license evidence for the dictionary, emoji dictionary, English and Greek
+Hunspell dictionaries and tokenizer data that beanKey distributes, and for the
+GGUF and input n-gram models that beanKey downloads on user action. It is also
+the distribution point for the license texts and notices of the statically
+linked llama-cpp-sys-2, its bundled llama.cpp and rsmarisa.
 It is not an inventory of all Cargo dependencies
 or system packages. beanKey's own license
 is provided separately in LICENSE.
@@ -24,12 +24,12 @@ Contents
 2. Bundled llama.cpp, YaRN and BPE tokenizer notices
 3. azooKey dictionary storage
 4. azooKey emoji dictionary and upstream data attribution
-5. zenz-v3.2-small GGUF model
+5. zenz-v3.2-small GGUF model (downloaded on user action)
 6. EfficientNGram tokenizer data
 7. rsmarisa
 8. English Hunspell dictionary (en_US)
 9. Greek Hunspell dictionary (el_GR)
-10. Input correction n-gram model (input_n5_lm_v1)
+10. Input correction n-gram model (input_n5_lm_v1; downloaded on user action)
 Appendix A. llama-cpp-sys-2 MIT license
 Appendix B. Bundled llama.cpp MIT license (also referenced by YaRN notice)
 Appendix C. azooKey MIT license for additional emoji data
@@ -238,6 +238,12 @@ Fetched file URL:
 Fixed model-card URL:
   https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf/raw/c67e03e07d215c869f591b274c1631170d3e11fe/README.md
 
+Distribution: this model is not included in beanKey packages. The beankey setup
+zenzai command downloads this fixed file on user action, verifies its SHA-256,
+and places it as model.gguf under the OS user data directory (macOS:
+~/Library/Application Support/beanKey/models/zenzai/model.gguf; Linux:
+${XDG_DATA_HOME:-$HOME/.local/share}/beankey/models/zenzai/model.gguf).
+
 License evidence: the fixed model card consists of YAML metadata declaring
 "license: apache-2.0". This is a metadata declaration, not a separate upstream
 license document or a copyright notice. The fixed model repository lists only
@@ -258,7 +264,7 @@ Fixed revision: c67e03e07d215c869f591b274c1631170d3e11fe
 File: ggml-model-Q5_K_M.gguf
 Source hash: sha256-KcIj1MIzJ7gP0T67WrJVUFekYxeZfV2jkVhP++8NtnM=
 License: Apache License 2.0, as declared by the fixed model card metadata.
-Changes by beanKey: none; the fetched bytes are copied directly.
+Changes by beanKey: none; the downloaded bytes are stored without modification.
 Upstream LICENSE and NOTICE: none at the fixed revision.
 
 
@@ -423,7 +429,13 @@ Archive SHA-256 (flat/SRI):
   sha256-Cq8yYUCpLVd7ICCQU0ZnK4zExH5jUWMordDxl1aKr3o=
 Archive SHA-256 (flat/hex):
   0aaf326140a92d577b2020905346672b8cc4c47e63516328add0f197568aaf7a
-Packaged content: these five files from the input_n5_lm_v1/ directory:
+Distribution: these files are not included in beanKey packages. The beankey
+setup lm-typo command downloads this fixed archive on user action, verifies its
+SHA-256, extracts the five files after verifying each file's SHA-256, and
+places them under the OS user data directory (macOS: ~/Library/Application
+Support/beanKey/models/lm-typo/; Linux:
+${XDG_DATA_HOME:-$HOME/.local/share}/beankey/models/lm-typo/).
+Downloaded content: these five files from the input_n5_lm_v1/ directory:
   lm_c_abc.marisa
   lm_c_bc.marisa
   lm_r_xbx.marisa

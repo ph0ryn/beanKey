@@ -4,7 +4,7 @@
 
 ## 開発環境
 
-`nix develop` を使用すると、Rust ツールチェーン、CMake、Ninja、C/C++ コンパイラ、Protobuf、bindgen 用 libclang に加え、固定テスト資産の環境変数（`BEANKEY_TEST_MODEL`、`BEANKEY_TEST_INPUT_NGRAM`）が設定されたシェルに入れます。Linux では Fcitx5 開発ライブラリも含まれます。
+`nix develop` を使用すると、Rust ツールチェーン、CMake、Ninja、C/C++ コンパイラ、Protobuf、bindgen 用 libclang が揃ったシェルに入れます。Linux では Fcitx5 開発ライブラリも含まれます。モデルは含まれないため、実モデルを使うテストは後述の手順で取得します。
 
 ```sh
 nix develop
@@ -16,7 +16,7 @@ Nix を使わずにビルドする場合は、リポジトリの Git submodule �
 - CMake（3.20 以上）、Ninja、C/C++ コンパイラ、Protobuf コンパイラ
 - bindgen が読み込める libclang（標準パスにない場合は `LIBCLANG_PATH` で指定）
 - Linux では Fcitx5Core（5.1.21 以上）、macOS では Command Line Tools
-- 固定 GGUF モデルと固定入力訂正 n-gram（[nix/assets.nix](../nix/assets.nix) の定義に従い取得し、CMake の `-DBEANKEY_MODEL` / `-DBEANKEY_INPUT_NGRAM` または環境変数 `BEANKEY_TEST_MODEL` / `BEANKEY_TEST_INPUT_NGRAM` で指定）
+- Zenzai モデルと入力訂正モデル（任意。実モデルを使うテストでは `beankey setup` で OS 標準の保存先へ取得します）
 
 辞書の読み込みには Rust の `rsmarisa`、外国語補完には `spellbook` を使うため、ネイティブの MARISA ライブラリや Hunspell 本体は不要です。
 
@@ -24,7 +24,7 @@ Nix を使わずにビルドする場合は、リポジトリの Git submodule �
 
 ### Nix flake チェック（推奨）
 
-ビルド、Rust テスト、C++/Objective-C++ テスト、パッケージ検証、モジュール検証を一括で実行します。
+ビルド、Rust テスト、C++/Objective-C++ テスト、パッケージ検証、モジュール検証を一括で実行します。モデルを取得せずに完結します。
 
 ```sh
 nix flake check --print-build-logs
@@ -32,13 +32,26 @@ nix flake check --print-build-logs
 
 ### Rust ワークスペーステスト
 
+モデルを必要としないテストを実行します。`#[ignore]` を付けた実モデルテストは実行されません。
+
 ```sh
 nix develop --command cargo test --locked --workspace --all-targets
 ```
 
+### 実モデルを使うテスト
+
+`beankey setup` でモデルを取得したあと、`--ignored` を付けて実行します。テストは OS 標準のモデル保存先を既定で参照し、`BEANKEY_TEST_MODEL` と `BEANKEY_TEST_INPUT_NGRAM` で個別のパスへ上書きできます。
+
+```sh
+beankey setup
+nix develop --command cargo test --locked --workspace --all-targets -- --ignored
+```
+
+パッケージを導入していない環境では、`beankey setup` の代わりに `cargo run -p beankey-cli -- setup` を実行します。
+
 ### CMake によるローカルビルドとテスト
 
-フロントエンドとデーモンをまとめてビルドし、CTest を実行します。`nix develop` 内では固定モデルと n-gram の環境変数が自動で参照されます。
+フロントエンド、デーモン、`beankey` CLI をまとめてビルドし、CTest を実行します。モデルを使うテストを実行する場合は、先に `beankey setup` でモデルを取得してください。
 
 ```sh
 nix develop --command sh -c '
@@ -83,5 +96,5 @@ beanKey は次の固定版リポジトリを設計・動作の参照基準とし
 
 - 資産台帳・ライセンス情報: [THIRD_PARTY_NOTICES.txt](../THIRD_PARTY_NOTICES.txt)
 - 辞書 submodule の固定: [.gitmodules](../.gitmodules)
-- モデル・n-gram の取得定義: [nix/assets.nix](../nix/assets.nix)
-- ハッシュ検証とインストール配置: [CMakeLists.txt](../CMakeLists.txt)（ローカルビルド）、[nix/packages.nix](../nix/packages.nix)（Nix パッケージ）
+- モデル・n-gram の取得元、SHA-256 検証、ZIP 展開、原子的配置: [crates/cli](../crates/cli/)（`beankey setup`）
+- インストール配置: [CMakeLists.txt](../CMakeLists.txt)（ローカルビルド）、[nix/packages.nix](../nix/packages.nix)（Nix パッケージ）

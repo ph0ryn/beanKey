@@ -2,7 +2,7 @@
 
 [azooKey Desktop](https://github.com/azooKey/azooKey-Desktop) の日本語入力体験を、NixOS 上の Fcitx5 と macOS で使うための日本語かな漢字変換エンジンです。
 
-Linux と macOS の両方で共通の操作感と変換設定を利用できます。ニューラルかな漢字変換モデルには [zenz-v3.2-small-gguf](https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf) を同梱します。
+Linux と macOS の両方で共通の操作感と変換設定を利用できます。Zenzai の GGUF モデルである [zenz-v3.2-small-gguf](https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf) と入力訂正モデル（`input_n5_lm_v1`）はパッケージに同梱せず、利用者の操作で取得します。
 
 > [!note]
 > 現在は実験的な段階です。設定や内部データ形式は、今後予告なく変わる可能性があります。
@@ -86,14 +86,27 @@ nix run .#macos-input-method
 
 `~/Library/Input Methods/beanKey.app` へ実体をコピーし、ローカル署名と入力ソースの登録を行います（登録だけでは入力ソースの有効化・選択は変更しません）。システム設定の **キーボード → テキスト入力 → 編集 → 追加** から日本語の **beanKey** を追加してください。
 
-アンインストールするときは、入力ソースから **beanKey** を外したうえで、`~/Library/Input Methods/beanKey.app` と `~/Library/Application Support/beanKey/package` を削除してください。学習データは別の `~/Library/Application Support/beanKey/learning` に残ります。
+アンインストールするときは、入力ソースから **beanKey** を外したうえで、`~/Library/Input Methods/beanKey.app` と `~/Library/Application Support/beanKey/package` を削除してください。取得済みモデルは `~/Library/Application Support/beanKey/models`、学習データは `~/Library/Application Support/beanKey/learning` に残ります。
+
+### モデルのセットアップ
+
+Zenzai モデルと入力訂正モデルは同梱されないため、利用者の操作で取得します。取得するまで辞書ベースのかな漢字変換は通常どおり動作し、デーモンや入力メソッドが自動でダウンロードすることはありません。
+
+```sh
+beankey setup            # Zenzai と入力訂正モデル
+beankey setup zenzai     # Zenzai モデル
+beankey setup lm-typo    # 入力訂正モデル
+beankey status           # 取得状態と保存先
+```
+
+macOS ではメニューバーの入力メニューにある「Zenzai モデルをセットアップ…」「入力訂正モデルをセットアップ…」からも実行できます。Fcitx5 ではシステムトレイのメニューにある「Setup Zenzai model」「Setup typo correction model」からも実行できます。保存先と詳しい操作は [操作方法](docs/usage.md#モデルのセットアップ) を参照してください。
 
 ## Features
 
 - **多様な入力方式** — ローマ字、AZIK、かな入力（JIS / US）、カスタム入力テーブルで入力できます。
 - **かな漢字変換** — 通常変換、ライブ変換、文節範囲の調整と文節単位の確定、文脈を考慮した候補提示を行えます。
 - **表記変換と Unicode 入力** — ひらがな、カタカナ、半角カナ、全角英数、半角英数への一括変換と、Unicode コードポイント入力を行えます。
-- **入力予測と入力訂正** — 日本語・英語・ギリシャ語の入力中予測と、辞書および言語モデルによる入力訂正を利用できます。
+- **入力予測と入力訂正** — 日本語・英語・ギリシャ語の入力中予測と、辞書および言語モデルによる入力訂正を利用できます。言語モデル入力訂正は入力訂正モデルの取得後に有効になります。
 - **学習とユーザー辞書** — 候補選択の学習・忘却・全消去に加え、ユーザー辞書を利用できます。
 - **宣言的な導入と設定** — NixOS module と Home Manager module で、Linux と macOS に共通の設定を適用できます。
 
@@ -138,7 +151,8 @@ programs.beanKey = {
 ## Troubleshooting
 
 - **macOS で初回導入や更新が反映されない**: 単体インストーラは起動中の旧プロセスを停止しません。ログアウトして再ログインしてください。
-- **入力開始直後に変換が反応しない**: デーモンは入力メソッドが必要時に自動起動します。初回のモデル読み込みが終わるまでは、キーを溜めずにアプリケーションへそのまま返します。
+- **Zenzai や言語モデル入力訂正が使われない**: モデルが未取得です。`beankey status` で取得状態を確認し、`beankey setup` または各フロントエンドのメニューから取得してください。取得するまでは辞書ベースの変換が動作します。
+- **入力開始直後に変換が反応しない**: デーモンは入力メソッドが必要時に自動起動します。初回の起動処理が終わるまでは、キーを溜めずにアプリケーションへそのまま返します。
 - **macOS でデーモンの起動状態を確認したい**: 起動診断ログは `~/Library/Logs/beanKey/daemon.log` に記録されます。
 
 ## Documentation
@@ -152,12 +166,19 @@ programs.beanKey = {
 
 ## Development
 
-`nix develop` は Rust ツールチェーン、CMake、Ninja、C/C++ コンパイラ、Protobuf、bindgen 用 libclang とテスト資産のパスを用意します。
+`nix develop` は Rust ツールチェーン、CMake、Ninja、C/C++ コンパイラ、Protobuf、bindgen 用 libclang を用意します。モデルは含まれません。
 
 Rust ワークスペースのテストを実行します。
 
 ```sh
 nix develop --command cargo test --locked --workspace --all-targets
+```
+
+実モデルを使うテストは、`beankey setup` でモデルを取得したうえで `-- --ignored` を付けて実行します。
+
+```sh
+beankey setup
+nix develop --command cargo test --locked --workspace --all-targets -- --ignored
 ```
 
 全パッケージのビルドと検証を一括で実行します。

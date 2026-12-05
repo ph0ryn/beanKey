@@ -135,7 +135,7 @@ TOML の `[learning]`、Nix の `settings.learning` で候補選択の学習を�
 
 ## Zenzai
 
-TOML の `[zenz]`、Nix の `settings.zenz` で同梱の固定 GGUF モデルによる候補評価を設定します。モデル自体を差し替える設定はありません。
+TOML の `[zenz]`、Nix の `settings.zenz` で、`beankey setup` で取得した固定 GGUF モデルによる候補評価を設定します。モデル自体の差し替えや保存先の指定はできません。モデルが未取得の場合、Zenzai による候補評価は行われません。
 
 | キー | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
@@ -159,12 +159,11 @@ TOML の `[zenz]`、Nix の `settings.zenz` で同梱の固定 GGUF モデルに
 
 ## 言語モデル入力訂正
 
-TOML の `[lm_typo]`、Nix の `settings.lm_typo` で EfficientNGram による入力訂正を設定します。
+TOML の `[lm_typo]`、Nix の `settings.lm_typo` で EfficientNGram による入力訂正を設定します。使用する n-gram は `beankey setup` で取得する固定モデル、tokenizer は同梱の固定ファイルを使い、パスの指定や差し替えはできません。
 
 | キー | 型 | 既定値 | 説明 |
 | --- | --- | --- | --- |
 | `enabled` | `bool` | `false` | 言語モデル入力訂正を有効化 |
-| `ngram` | table（省略可） | 未指定 | 使用する EfficientNGram を明示指定する場合の設定。省略時は同梱の固定 n-gram と tokenizer を使用 |
 | `beam_size` | 1〜256 の整数 | `16` | 探索時のビーム幅 |
 | `top_k` | 1〜256 の整数 | `32` | 各ステップで探索する token 数の上限 |
 | `n_best` | 1〜64 の整数 | `3` | 返す入力訂正候補数 |
@@ -173,14 +172,7 @@ TOML の `[lm_typo]`、Nix の `settings.lm_typo` で EfficientNGram による�
 | `deletion_cost` | 有限かつ 0 以上の浮動小数点数 | `3.0` | 文字削除の channel cost |
 | `transposition_cost` | 有限かつ 0 以上の浮動小数点数 | `2.0` | 隣接文字入れ替えの channel cost |
 
-`beam_size`、`top_k`、`n_best`、`max_steps`、各 cost、および `ngram` の妥当性は `enabled` の値にかかわらず常に検証します。`[lm_typo.ngram]` を明示する場合は 4 項目すべて必須です。
-
-| キー | 型 | 説明 |
-| --- | --- | --- |
-| `prefix` | パス文字列 | EfficientNGram ファイル群の prefix |
-| `tokenizer` | パス文字列 | 対応する tokenizer JSON のパス |
-| `n` | 2 以上の整数 | n-gram の次数 |
-| `discount` | 0.0 以上 1.0 未満の有限の浮動小数点数 | ディスカウント係数 |
+`beam_size`、`top_k`、`n_best`、`max_steps`、各 cost の妥当性は `enabled` の値にかかわらず常に検証します。`[lm_typo.ngram]` は受け付けません。モデルが未取得の場合、`enabled = true` でも言語モデル入力訂正は動作しません。モデルの取得方法は [操作方法](usage.md#モデルのセットアップ) を参照してください。
 
 ## 推論の固定プロファイル
 

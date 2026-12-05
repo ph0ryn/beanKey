@@ -1,7 +1,4 @@
-{
-  craneLib,
-  pkgs,
-}:
+{ pkgs }:
 
 let
   inherit (pkgs) lib;
@@ -14,67 +11,32 @@ let
     root = ../.;
   };
 
-  daemonSource = filteredSource "beankey-daemon-source" [
-    ".cargo"
-    "Cargo.lock"
-    "Cargo.toml"
-    "LICENSE"
-    "THIRD_PARTY_NOTICES.txt"
-    "crates"
-    "ipc/beankey.proto"
-  ];
+  # The Rust hooks always pass --target, so artifacts land in a triple subdir.
+  targetReleaseDir = "target/${pkgs.stdenv.targetPlatform.rust.cargoShortTarget}/release";
 
-  # buildDepsOnly sees a dummy workspace whose local package versions are
-  # normalized to 0.0.0. Excluding Cargo.lock and stripping the version fields
-  # keeps a release bump of Cargo.toml from invalidating cargoArtifacts. The
-  # source name must match daemonSource: llama-cpp-sys's CMake cache records
-  # absolute build paths, and buildPackage has to unpack at the same directory.
-  daemonDepsSource = filteredSource "beankey-daemon-source" [
-    ".cargo"
-    "Cargo.toml"
-    "crates"
-  ];
-
-  normalizedCargoLock = craneLib.writeTOML "Cargo.lock" (
-    let
-      lock = builtins.fromTOML (builtins.readFile ../Cargo.lock);
-    in
-    lock
-    // {
-      package = map (p: if p ? source then p else p // { version = "0.0.0"; }) lock.package;
-    }
-  );
-
-  stripCargoTomlVersion =
-    path:
-    !(lib.lists.hasPrefix [ "package" "version" ] path)
-    && !(lib.lists.hasPrefix [ "workspace" "package" "version" ] path);
-
-  daemonDummySrc = craneLib.mkDummySrc {
-    src = daemonDepsSource;
-    cargoLock = normalizedCargoLock;
-    cleanCargoTomlFilter =
-      path: stripCargoTomlVersion path && craneLib.filters.cargoTomlConservative path;
-  };
-
-  # Cargo.lock pins rsmarisa to a git revision, so crane must vendor that
-  # checkout instead of relying on cargo to fetch it inside the sandbox.
-  cargoVendorDir = craneLib.vendorCargoDeps {
-    src = daemonSource;
-    outputHashes = {
-      "git+https://github.com/ph0ryn/rsmarisa?rev=2dd48bcf4f8a68aeb60323bb4e1f0e1d6521c5bc#2dd48bcf4f8a68aeb60323bb4e1f0e1d6521c5bc" =
-        "sha256-gNwUWpQ73EVUWpJULeTUaxT5x7Mz7VUIFAsnnALIE0I=";
-    };
-  };
-
-  # buildDepsOnly and buildPackage must see the same toolchain, environment,
-  # and flags, otherwise the workspace crates (and llama.cpp behind
-  # llama-cpp-sys-2) would be rebuilt a second time from the real sources.
-  commonArgs = {
+  daemon = pkgs.rustPlatform.buildRustPackage {
     pname = "beankey-daemon";
-    src = daemonSource;
-    inherit cargoVendorDir;
-    cargoExtraArgs = "--locked";
+    inherit version;
+    src = filteredSource "beankey-daemon-source" [
+      ".cargo"
+      "Cargo.lock"
+      "Cargo.toml"
+      "LICENSE"
+      "THIRD_PARTY_NOTICES.txt"
+      "crates"
+      "ipc/beankey.proto"
+    ];
+    cargoLock = {
+      lockFile = ../Cargo.lock;
+      allowBuiltinFetchGit = true;
+    };
+    cargoBuildType = "release";
+    cargoCheckType = "release";
+    cargoTestFlags = [
+      "--lib"
+      "--bins"
+      "--tests"
+    ];
     # llama-cpp-sys drives CMake/Ninja itself; the stdenv hooks must not take
     # over cargo's build or test phases.
     dontUseNinjaBuild = true;
@@ -89,78 +51,35 @@ let
     buildInputs = [
       pkgs.protobuf
     ];
-    env = {
-      CARGO_PROFILE = "release";
+    # Mirror the CMake Daemon install rules so the executable keeps resolving
+    # its assets through current_exe().canonicalize()/../share/beankey. Only
+    # the repository assets are installed here; the Zenzai model and the typo
+    # correction n-gram are installed into the user's data directory by
+    # `beankey setup`, so this package must not bundle them.
+    installPhase = ''
+      runHook preInstall
+      install -Dm755 '${targetReleaseDir}/beankey-daemon' "$out/bin/beankey-daemon"
+      install -Dm755 '${targetReleaseDir}/beankey' "$out/bin/beankey"
+      mkdir -p "$out/share/beankey/dictionary"
+      cp -a crates/converter/assets/dictionary/azookeyKanaKanji/Dictionary/. "$out/share/beankey/dictionary/"
+      install -Dm644 crates/converter/assets/dictionary/azookeyEmoji/EmojiDictionary/emoji_all_E17.0.txt \
+        "$out/share/beankey/emoji-dictionary.txt"
+      mkdir -p "$out/share/beankey/hunspell-english" "$out/share/beankey/hunspell-greek"
+      cp -a crates/converter/assets/dictionary/hunspellEnglish/. "$out/share/beankey/hunspell-english/"
+      cp -a crates/converter/assets/dictionary/hunspellGreek/. "$out/share/beankey/hunspell-greek/"
+      install -Dm644 crates/converter/assets/tokenizer/tokenizer.json \
+        "$out/share/beankey/tokenizer.json"
+      install -Dm644 LICENSE "$out/share/licenses/beankey/LICENSE"
+      install -Dm644 THIRD_PARTY_NOTICES.txt "$out/share/licenses/beankey/THIRD_PARTY_NOTICES.txt"
+      runHook postInstall
+    '';
+    meta = {
+      description = "beanKey kana-kanji conversion daemon";
+      license = lib.licenses.mit;
+      mainProgram = "beankey-daemon";
+      platforms = lib.platforms.linux ++ [ "aarch64-darwin" ];
     };
   };
-
-  # The dependency derivation is keyed on the manifests and lock file only, so
-  # it must not follow the workspace version when a release bumps Cargo.toml.
-  cargoArtifacts = craneLib.buildDepsOnly (
-    commonArgs
-    // {
-      src = null;
-      dummySrc = daemonDummySrc;
-      version = "0.0.0";
-      cargoTestExtraArgs = "--no-run --lib --bins --tests";
-    }
-  );
-
-  daemon = craneLib.buildPackage (
-    commonArgs
-    // {
-      inherit version;
-      inherit cargoArtifacts;
-      doCheck = true;
-      cargoTestExtraArgs = "--lib --bins --tests";
-      # CMake stores absolute build paths, and Nix gives every Darwin build a
-      # different $NIX_BUILD_TOP. Relocate the cached llama.cpp tree so the
-      # artifacts from buildDepsOnly are usable without a full C++ rebuild.
-      preBuild = ''
-        for buildDir in target/release/build/llama-cpp-sys-*/out/build; do
-          [ -f "$buildDir/CMakeCache.txt" ] || continue
-          oldRoot=$(${pkgs.gnused}/bin/sed -n \
-            's|^CMAKE_CACHEFILE_DIR:INTERNAL=\(.*\)/target/.*|\1|p' "$buildDir/CMakeCache.txt" | head -n 1)
-          if [ -n "$oldRoot" ] && [ "$oldRoot" != "$PWD" ]; then
-            ${pkgs.gnugrep}/bin/grep -rlI -- "$oldRoot" target/release/build | while IFS= read -r file; do
-              ${pkgs.gnused}/bin/sed -i "s|$oldRoot|$PWD|g" "$file"
-            done || true
-          fi
-        done
-      '';
-      # Mirror the CMake Daemon install rules so the executable keeps resolving
-      # its assets through current_exe().canonicalize()/../share/beankey. Only
-      # the repository assets are installed here; the Zenzai model and the typo
-      # correction n-gram are installed into the user's data directory by
-      # `beankey setup`, so this package must not bundle them.
-      installPhase = ''
-        runHook preInstall
-        install -Dm755 "$postBuildInstallFromCargoBuildLogOut/bin/beankey-daemon" "$out/bin/beankey-daemon"
-        install -Dm755 "$postBuildInstallFromCargoBuildLogOut/bin/beankey" "$out/bin/beankey"
-        mkdir -p "$out/share/beankey/dictionary"
-        cp -a crates/converter/assets/dictionary/azookeyKanaKanji/Dictionary/. "$out/share/beankey/dictionary/"
-        install -Dm644 crates/converter/assets/dictionary/azookeyEmoji/EmojiDictionary/emoji_all_E17.0.txt \
-          "$out/share/beankey/emoji-dictionary.txt"
-        mkdir -p "$out/share/beankey/hunspell-english" "$out/share/beankey/hunspell-greek"
-        cp -a crates/converter/assets/dictionary/hunspellEnglish/. "$out/share/beankey/hunspell-english/"
-        cp -a crates/converter/assets/dictionary/hunspellGreek/. "$out/share/beankey/hunspell-greek/"
-        install -Dm644 crates/converter/assets/tokenizer/tokenizer.json \
-          "$out/share/beankey/tokenizer.json"
-        install -Dm644 LICENSE "$out/share/licenses/beankey/LICENSE"
-        install -Dm644 THIRD_PARTY_NOTICES.txt "$out/share/licenses/beankey/THIRD_PARTY_NOTICES.txt"
-        runHook postInstall
-      '';
-      meta = {
-        description = "beanKey kana-kanji conversion daemon";
-        license = lib.licenses.mit;
-        mainProgram = "beankey-daemon";
-        platforms = lib.platforms.linux ++ [ "aarch64-darwin" ];
-      };
-      passthru = {
-        inherit cargoArtifacts;
-      };
-    }
-  );
 
   fcitx5-addon = import ./fcitx5-addon.nix {
     inherit daemon pkgs;

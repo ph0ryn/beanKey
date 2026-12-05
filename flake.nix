@@ -8,7 +8,6 @@
       url = "github:nix-community/home-manager";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    crane.url = "github:ipetkov/crane";
   };
 
   outputs =
@@ -16,7 +15,6 @@
       self,
       nixpkgs,
       home-manager,
-      crane,
       ...
     }:
     let
@@ -36,8 +34,7 @@
         system:
         let
           pkgs = pkgsFor system;
-          craneLib = crane.mkLib pkgs;
-          publishedPackages = import ./nix/packages.nix { inherit craneLib pkgs; };
+          publishedPackages = import ./nix/packages.nix { inherit pkgs; };
         in
         publishedPackages
         // {

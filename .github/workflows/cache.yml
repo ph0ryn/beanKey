@@ -4,7 +4,6 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -17,7 +16,7 @@ jobs:
   cache:
     name: Cache (${{ matrix.system }})
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -40,10 +39,6 @@ jobs:
         with:
           name: beankey
           authToken: "${{ secrets.CACHIX_AUTH_TOKEN }}"
-          # cachix-action v17 parses this input by splitting on literal spaces
-          # (src/main.ts: splitArgs), so both paths must stay on one line.
-          pathsToPush: result result-deps
+          pathsToPush: result
       - name: Build packages
         run: nix build --print-build-logs ".#packages.${{ matrix.system }}.default"
-      - name: Build daemon dependencies
-        run: nix build --print-build-logs -o result-deps ".#packages.${{ matrix.system }}.daemon.cargoArtifacts"

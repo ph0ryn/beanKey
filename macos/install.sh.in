@@ -102,6 +102,7 @@ staging=$(mktemp -d "$parent/.beanKey-install.XXXXXX")
 /usr/bin/ditto "$source_bundle" "$staging/beanKey.app"
 chmod -R u+w "$staging/beanKey.app"
 /usr/bin/codesign --force --sign - "$staging/beanKey.app/Contents/Resources/beankey/bin/beankey-daemon"
+/usr/bin/codesign --force --sign - "$staging/beanKey.app/Contents/Resources/beankey/bin/beankey"
 /usr/bin/codesign --force --sign - "$staging/beanKey.app"
 if [[ -e "$destination" ]]; then
   mv "$destination" "$staging/previous.app"

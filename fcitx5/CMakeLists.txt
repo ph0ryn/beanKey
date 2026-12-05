@@ -81,4 +81,8 @@ if(BUILD_TESTING)
   target_link_libraries(beankey-startup-test PRIVATE beankey-engine Threads::Threads)
   add_test(NAME beankey-startup COMMAND beankey-startup-test)
   set_tests_properties(beankey-startup PROPERTIES TIMEOUT 60)
+
+  add_test(NAME beankey-fcitx5-install COMMAND bash
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/install_test.sh"
+    "${CMAKE_CURRENT_SOURCE_DIR}/install.sh")
 endif()

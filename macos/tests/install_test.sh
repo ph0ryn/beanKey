@@ -19,6 +19,7 @@ mkdir -p "$package/bin" "$(dirname "$app")"
 /usr/bin/ditto "$source_bundle" "$app"
 mkdir -p "$app/Contents/Resources/beankey/bin"
 cp /usr/bin/true "$app/Contents/Resources/beankey/bin/beankey-daemon"
+cp /usr/bin/true "$app/Contents/Resources/beankey/bin/beankey"
 
 # Do not register a real input source during the test.
 cat > "$package/bin/beankey-register-input-method" <<'EOF'

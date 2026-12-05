@@ -13,6 +13,30 @@ Linux と macOS の両方で共通の操作感と変換設定を利用できま�
 
 `beanKey.inputs.nixpkgs.follows` を指定する必要はありません。デーモンは beanKey 自身が固定した nixpkgs でビルドした Cachix 配布物を使い、Fcitx5 アドオンは利用者の nixpkgs でビルドするため、利用者の Fcitx5 と C++20 ABI が一致します。`follows` を指定するとキャッシュ条件が変わり、ビルドが必要になる場合があります。
 
+### Prebuilt Archives (Non-Nix)
+
+[GitHub Releases](https://github.com/ph0ryn/beanKey/releases) からプラットフォーム向けのアーカイブと `SHA256SUMS` を取得できます。
+
+- **Linux（Fcitx5、`x86_64` / `aarch64`）**: ディストリビューションのパッケージマネージャーで Fcitx5 を導入したうえで、`beankey-linux-x86_64.tar.gz`（または `beankey-linux-aarch64.tar.gz`）を展開してインストーラを実行します。
+
+  ```sh
+  tar -xzf beankey-linux-x86_64.tar.gz
+  cd beankey-linux-x86_64
+  sudo ./install.sh
+  ```
+
+  `/usr/local` へデーモン・`beankey` CLI・辞書一式、Fcitx5 の addon ディレクトリへ `fcitx5-beankey.so` を配置します（`--addon-dir` で配置先を上書き可能）。導入後に `fcitx5 -r` で再起動し、`fcitx5-configtool` から `beanKey` を追加してください。アンインストールは `sudo ./install.sh --uninstall` で行えます。
+
+- **macOS（Apple Silicon）**: `beankey-macos-aarch64.tar.gz` を展開してインストーラを実行します。公証されていないビルドのため、ブラウザからダウンロードして検疫属性が付いている場合は展開後に `xattr` で解除してから実行してください。
+
+  ```sh
+  tar -xzf beankey-macos-aarch64.tar.gz
+  xattr -dr com.apple.quarantine beankey-macos-aarch64
+  ./beankey-macos-aarch64/bin/beankey-install
+  ```
+
+  `~/Library/Input Methods/beanKey.app` へ実体をコピーし、ローカル署名と入力ソースの登録を行います。システム設定の **キーボード → テキスト入力 → 編集 → 追加** から日本語の **beanKey** を追加してください。
+
 ### Cachix (Optional)
 
 [beankey の Cachix](https://beankey.cachix.org) を設定すると、キャッシュにあるビルド済みパッケージを取得できます。

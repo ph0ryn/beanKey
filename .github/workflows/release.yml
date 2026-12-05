@@ -1,4 +1,4 @@
-name: Release notes
+name: Release
 
 on:
   push:
@@ -6,37 +6,128 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  build-linux:
+    name: Build Linux release (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v6.1.0
+        with:
+          submodules: recursive
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            curl \
+            libclang-dev \
+            libfcitx5core-dev \
+            ninja-build \
+            pkg-config \
+            protobuf-compiler
+      - name: Ensure Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          else
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
+      - name: Build, test, and package Linux release
+        run: |
+          bash scripts/package-linux.sh \
+            "${{ matrix.arch }}" \
+            "dist/beankey-linux-${{ matrix.arch }}.tar.gz"
+      - name: Upload Linux release archive
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: beankey-linux-${{ matrix.arch }}
+          path: dist/beankey-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS release (aarch64)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@v6.1.0
+        with:
+          submodules: recursive
+      - name: Install build dependencies
+        run: brew install cmake ninja protobuf
+      - name: Ensure Rust toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          else
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
+      - name: Build, test, and package macOS release
+        run: |
+          bash scripts/package-macos.sh \
+            aarch64 \
+            dist/beankey-macos-aarch64.tar.gz
+      - name: Upload macOS release archive
+        uses: actions/upload-artifact@v4.6.2
+        with:
+          name: beankey-macos-aarch64
+          path: dist/beankey-macos-aarch64.tar.gz
+          if-no-files-found: error
+
   draft-release:
     name: Draft GitHub Release
+    needs: [build-linux, build-macos]
     runs-on: ubuntu-slim
+    permissions:
+      contents: write
     steps:
       - name: Check out release tag
         uses: actions/checkout@v6.1.0
         with:
           fetch-depth: 0
-      - name: Find previous tag
-        id: previous
-        run: |
-          previous_tag=$(git describe --tags --match 'v[0-9]*' --abbrev=0 "${GITHUB_REF_NAME}^")
-          skip_args=$(git log --format='%H %s' "${previous_tag}..${GITHUB_REF_NAME}" | awk '$2 ~ /^[[:alpha:]]+\(release\)!?:$/ { printf "--skip-commit %s ", $1 }')
-          printf 'tag=%s\n' "$previous_tag" >> "$GITHUB_OUTPUT"
-          printf 'skip_args=%s\n' "$skip_args" >> "$GITHUB_OUTPUT"
       - name: Generate release notes
         uses: orhun/git-cliff-action@v4.8.0
         with:
-          version: v2.13.1
-          args: ${{ steps.previous.outputs.tag }}..${{ github.ref_name }} ${{ steps.previous.outputs.skip_args }}
+          args: --current --strip header --skip-commit ${{ github.sha }}
         env:
-          OUTPUT: release-notes.md
-      - name: Remove emoji from headings
+          OUTPUT: release/notes.md
+      - name: Download release archives
+        uses: actions/download-artifact@v4.3.0
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums
+        working-directory: dist
         run: |
-          test -s release-notes.md
-          sed -i -E 's/^(### )[^[:alnum:]]+ /\1/' release-notes.md
+          sha256sum \
+            beankey-linux-x86_64.tar.gz \
+            beankey-linux-aarch64.tar.gz \
+            beankey-macos-aarch64.tar.gz \
+            > SHA256SUMS
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3.0.3
         with:
-          body_path: release-notes.md
+          body_path: release/notes.md
           draft: true
+          files: |
+            dist/beankey-linux-x86_64.tar.gz
+            dist/beankey-linux-aarch64.tar.gz
+            dist/beankey-macos-aarch64.tar.gz
+            dist/SHA256SUMS

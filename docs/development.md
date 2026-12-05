@@ -4,7 +4,7 @@
 
 ## 開発環境
 
-`nix develop` を使用すると、Rust ツールチェーン、CMake、Ninja、C/C++ コンパイラ、Protobuf、bindgen 用 libclang が揃ったシェルに入れます。Linux では Fcitx5 開発ライブラリも含まれます。モデルは含まれないため、実モデルを使うテストは後述の手順で取得します。
+`nix develop` を使用すると、Rust ツールチェーン、CMake、Ninja、C/C++ コンパイラ、`protoc`、bindgen 用 libclang が揃ったシェルに入れます。Linux では Fcitx5 開発ライブラリも含まれます。モデルは含まれないため、実モデルを使うテストは後述の手順で取得します。
 
 ```sh
 nix develop
@@ -13,12 +13,14 @@ nix develop
 Nix を使わずにビルドする場合は、リポジトリの Git submodule を初期化した上で、次のツールと固定資産を用意します。
 
 - Rust ツールチェーン（edition 2024、MSRV 1.85）
-- CMake（3.20 以上）、Ninja、C/C++ コンパイラ、Protobuf コンパイラ
+- CMake（3.20 以上）、Ninja、C/C++ コンパイラ、`protoc`（Rust デーモンのビルドで使う）
 - bindgen が読み込める libclang（標準パスにない場合は `LIBCLANG_PATH` で指定）
 - Linux では Fcitx5Core（5.1.21 以上）、macOS では Command Line Tools
 - Zenzai モデルと入力訂正モデル（任意。実モデルを使うテストでは `beankey setup` で OS 標準の保存先へ取得します）
 
 辞書の読み込みには Rust の `rsmarisa`、外国語補完には `spellbook` を使うため、ネイティブの MARISA ライブラリや Hunspell 本体は不要です。
+
+Protobuf は Rust デーモンのビルドで `prost-build` が使う `protoc` のみを必要とし、C++ の Fcitx5 addon と Objective-C++ の macOS 入力メソッドは protobuf ランタイムにリンクしません。
 
 ## ビルドとテスト
 
@@ -70,6 +72,17 @@ nix develop --command sh -c '
   ctest --test-dir build --output-on-failure -R beankey-macos-session
 '
 ```
+
+### リリースアーカイブのビルド（非 Nix）
+
+`protoc` を用意した環境で、リリースアーカイブを生成します。
+
+```sh
+bash scripts/package-linux.sh x86_64 dist/beankey-linux-x86_64.tar.gz       # Linux
+bash scripts/package-macos.sh aarch64 dist/beankey-macos-aarch64.tar.gz     # macOS
+```
+
+パッケージングスクリプトは CTest の合格に加え、Linux では `ldd` による外部 `libprotobuf`/`libabsl` 非依存、macOS では `otool -L` によるシステムライブラリ・フレームワーク以外への非依存を検証します。
 
 ### フォーマット
 

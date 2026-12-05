@@ -87,24 +87,19 @@ impl Error for ServerError {
     }
 }
 
+/// The published listener and the socket path it owns.
+///
+/// The process lock is deliberately not part of this endpoint so shutdown can
+/// remove the socket, drain connections, and commit learning before the lock is
+/// released. The listener is declared first so it closes before the socket path
+/// is unlinked when the endpoint is dropped.
 struct RuntimeEndpoint {
     listener: UnixListener,
-    socket_path: PathBuf,
-    socket_device: u64,
-    socket_inode: u64,
-    _runtime_directory: File,
-    _lock: File,
+    _socket: PublishedSocket,
 }
 
 impl RuntimeEndpoint {
-    fn bind(reservation: DaemonServerReservation) -> Result<Self, ServerError> {
-        let DaemonServerReservation {
-            socket_path,
-            runtime_directory,
-            lock,
-            uid,
-        } = reservation;
-
+    fn bind(socket_path: PathBuf, uid: u32) -> Result<Self, ServerError> {
         let listener = UnixListener::bind(&socket_path).map_err(ServerError::Socket)?;
         let metadata = match configure_socket(&listener, &socket_path, uid) {
             Ok(metadata) => metadata,
@@ -117,12 +112,33 @@ impl RuntimeEndpoint {
         };
         Ok(Self {
             listener,
-            socket_path,
-            socket_device: metadata.dev(),
-            socket_inode: metadata.ino(),
-            _runtime_directory: runtime_directory,
-            _lock: lock,
+            _socket: PublishedSocket {
+                path: socket_path,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
         })
+    }
+}
+
+/// Unlinks the socket this server published, leaving foreign paths untouched.
+struct PublishedSocket {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl Drop for PublishedSocket {
+    fn drop(&mut self) {
+        let Ok(metadata) = fs::symlink_metadata(&self.path) else {
+            return;
+        };
+        if metadata.file_type().is_socket()
+            && metadata.dev() == self.device
+            && metadata.ino() == self.inode
+        {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -146,18 +162,14 @@ fn configure_socket(
     Ok(metadata)
 }
 
-impl Drop for RuntimeEndpoint {
-    fn drop(&mut self) {
-        let Ok(metadata) = fs::symlink_metadata(&self.socket_path) else {
-            return;
-        };
-        if metadata.file_type().is_socket()
-            && metadata.dev() == self.socket_device
-            && metadata.ino() == self.socket_inode
-        {
-            let _ = fs::remove_file(&self.socket_path);
-        }
-    }
+/// Keeps the process-wide daemon lock held for the whole server lifetime.
+///
+/// `DaemonServer` declares its endpoint before this lock, so dropping a server
+/// without `run()` still closes the listener and removes the socket before the
+/// process lock is released.
+struct ProcessLock {
+    _runtime_directory: File,
+    _lock: File,
 }
 
 /// Holds the process lock during resource initialization without publishing a socket.
@@ -172,9 +184,18 @@ pub struct DaemonServerReservation {
 impl DaemonServerReservation {
     /// Publishes the listener only once the runtime is ready, retaining the same lock.
     pub fn bind(self, runtime: DaemonRuntime) -> Result<DaemonServer, ServerError> {
-        let uid = self.uid;
+        let Self {
+            socket_path,
+            runtime_directory,
+            lock,
+            uid,
+        } = self;
         Ok(DaemonServer {
-            endpoint: RuntimeEndpoint::bind(self)?,
+            endpoint: RuntimeEndpoint::bind(socket_path, uid)?,
+            lock: ProcessLock {
+                _runtime_directory: runtime_directory,
+                _lock: lock,
+            },
             runtime,
             uid,
         })
@@ -182,7 +203,12 @@ impl DaemonServerReservation {
 }
 
 pub struct DaemonServer {
+    /// Declared before `lock` so dropping a server without `run()` closes the
+    /// listener and removes the socket while the process lock is still held.
     endpoint: RuntimeEndpoint,
+    /// Released only after the endpoint is closed, inference is cancelled, the
+    /// connection workers are drained, and learning is committed.
+    lock: ProcessLock,
     runtime: DaemonRuntime,
     uid: u32,
 }
@@ -314,7 +340,9 @@ impl DaemonServer {
             }
         }
 
-        // Stop accepting and remove the socket before draining in-flight requests.
+        // Stop accepting: close the listener and remove the socket before
+        // draining in-flight requests. `self.lock` intentionally stays held so
+        // no new daemon can start while this one is still draining.
         drop(self.endpoint);
         // A SIGTERM/SIGINT must abort a decode that is already running; later
         // bursts of every connection observe the same shutdown flag.
@@ -328,6 +356,9 @@ impl DaemonServer {
         if let Err(error) = self.runtime.commit_learning() {
             eprintln!("beankey-daemon: learning memory commit failed during shutdown: {error}");
         }
+        // The process lock is released only now that the socket is gone and
+        // every worker has been drained and its learning committed.
+        drop(self.lock);
         Ok(())
     }
 }
@@ -983,6 +1014,91 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_process_lock_until_the_drain_finishes() {
+        let _lock = server_state_lock();
+        let root = TempDir::new().unwrap();
+        let socket = root.path().join("beankey/daemon.sock");
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let runtime = DaemonRuntime::open_with_zenz_model(
+            dictionary_root(),
+            Box::new(BlockingModel {
+                entered,
+                release: release_rx,
+                blocked_once: false,
+                active: Arc::new(AtomicUsize::new(0)),
+                peak: Arc::new(AtomicUsize::new(0)),
+                drops: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+        .unwrap();
+        let server = DaemonServer::bind(runtime, root.path(), "beankey/daemon.sock").unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let runner = thread::spawn(move || {
+            done.send(server.run()).unwrap();
+        });
+
+        let mut client = UnixStream::connect(&socket).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write_envelope(&mut client, &start_request(1)).unwrap();
+        assert_state(&mut client, 1);
+        write_envelope(
+            &mut client,
+            &request(
+                2,
+                Payload::KeyEvent(protocol::KeyEvent {
+                    action: protocol::UserAction::Input as i32,
+                    input: "はし".into(),
+                    ..Default::default()
+                }),
+            ),
+        )
+        .unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("zenz inference did not start");
+
+        // SAFETY: the installed handler only performs a lock-free atomic store.
+        unsafe {
+            libc::raise(libc::SIGINT);
+        }
+
+        // Wait for shutdown to close the listener and remove the socket. The
+        // worker is still blocked inside the model, so `run` is draining it and
+        // cannot have released the lock yet.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while socket.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "shutdown did not remove the socket"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            matches!(
+                DaemonServer::reserve(root.path(), "beankey/daemon.sock"),
+                Err(ServerError::LockBusy)
+            ),
+            "the process lock must stay held while connection workers drain"
+        );
+
+        release.send(()).unwrap();
+        let result = finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the daemon did not finish draining");
+        assert!(result.is_ok());
+        runner.join().unwrap();
+        drop(client);
+
+        let reservation = DaemonServer::reserve(root.path(), "beankey/daemon.sock").unwrap();
+        drop(reservation);
+        assert!(!socket.exists());
+        TERMINATING.store(false, Ordering::Release);
+    }
+
+    #[test]
     fn reserves_the_lock_without_publishing_an_unready_socket() {
         let root = TempDir::new().unwrap();
         let socket = root.path().join("beankey/daemon.sock");
@@ -992,7 +1108,8 @@ mod tests {
             DaemonServer::reserve(root.path(), "beankey/daemon.sock"),
             Err(ServerError::LockBusy)
         ));
-        let endpoint = RuntimeEndpoint::bind(reservation).unwrap();
+        let endpoint =
+            RuntimeEndpoint::bind(reservation.socket_path.clone(), reservation.uid).unwrap();
         assert!(UnixStream::connect(&socket).is_ok());
         assert!(matches!(
             DaemonServer::reserve(root.path(), "beankey/daemon.sock"),
@@ -1000,6 +1117,7 @@ mod tests {
         ));
         drop(endpoint);
         assert!(!socket.exists());
+        drop(reservation);
 
         let unused = DaemonServer::reserve(root.path(), "beankey/daemon.sock").unwrap();
         drop(unused);
@@ -1015,20 +1133,20 @@ mod tests {
         let stale_path = runtime.join("daemon.sock");
         drop(UnixListener::bind(&stale_path).unwrap());
 
-        let endpoint = DaemonServer::reserve(root.path(), "beankey/daemon.sock")
-            .and_then(RuntimeEndpoint::bind)
-            .unwrap();
+        let reservation = DaemonServer::reserve(root.path(), "beankey/daemon.sock").unwrap();
+        let endpoint =
+            RuntimeEndpoint::bind(reservation.socket_path.clone(), reservation.uid).unwrap();
         let directory = fs::metadata(&runtime).unwrap();
         let socket = fs::symlink_metadata(&stale_path).unwrap();
         assert_eq!(directory.mode() & 0o777, 0o700);
         assert_eq!(socket.mode() & 0o777, 0o600);
         assert!(matches!(
-            DaemonServer::reserve(root.path(), "beankey/daemon.sock")
-                .and_then(RuntimeEndpoint::bind),
+            DaemonServer::reserve(root.path(), "beankey/daemon.sock"),
             Err(ServerError::AlreadyRunning)
         ));
         drop(endpoint);
         assert!(!stale_path.exists());
+        drop(reservation);
     }
 
     #[test]
@@ -1039,8 +1157,7 @@ mod tests {
         File::create(runtime.join("daemon.sock")).unwrap();
 
         assert!(matches!(
-            DaemonServer::reserve(root.path(), "beankey/daemon.sock")
-                .and_then(RuntimeEndpoint::bind),
+            DaemonServer::reserve(root.path(), "beankey/daemon.sock"),
             Err(ServerError::UnsafeSocket)
         ));
         assert!(runtime.join("daemon.sock").is_file());

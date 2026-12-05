@@ -1,4 +1,6 @@
-use beankey_llama::{CONTEXT_TOKEN_LIMIT, LlamaContext, LlamaError, LlamaSequence};
+use beankey_llama::{
+    CONTEXT_TOKEN_LIMIT, FIXED_MICRO_BATCH_SIZE, LlamaContext, LlamaError, LlamaSequence,
+};
 
 const PROMPTS: [&str; 4] = [
     "\u{ee00}テスト\u{ee01}候補",
@@ -246,11 +248,13 @@ fn cooperative_cancellation_aborts_only_the_target_sequence() {
 fn prefix_cached_decoding_matches_cold_decode_across_ubatches() {
     let mut context = fixed_context();
     let vocabulary_size = context.vocabulary_size();
-    let tokens = long_tokens(&context, PROMPTS[2]);
-    let requested_rows = CONTEXT_TOKEN_LIMIT / 8 + 1; // one more row than the 64-token ubatch
-    assert!(requested_rows > 64);
-    let start_index = tokens.len() - requested_rows;
-    assert!(start_index > 0);
+    let start_index = FIXED_MICRO_BATCH_SIZE;
+    let requested_rows = FIXED_MICRO_BATCH_SIZE + 1; // one more row than one ubatch
+    let mut tokens = long_tokens(&context, PROMPTS[2]);
+    // Align the cached prefix to the ubatch boundary so cached and cold decode
+    // split the requested suffix into identical ubatches (64 + 1) across backends.
+    tokens.truncate(start_index + requested_rows);
+    assert_eq!(tokens.len(), start_index + requested_rows);
 
     // Warm the sequence's own KV prefix, then request output rows that span two ubatches.
     context

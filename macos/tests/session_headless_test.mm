@@ -551,11 +551,81 @@ static void sharedConnectionIsolationTest() {
           "remove isolation socket directory");
 }
 
+// A session whose state cannot be applied locally is dropped while the shared
+// transport stays alive, so its daemon session must be ended without leaving an
+// orphaned composition behind.
+static void displayFailureEndsSessionTest() {
+  std::array<char, 64> pattern{};
+  std::string path;
+  const int listener = createListener(
+      pattern, "/private/tmp/beankey-macos-display.XXXXXX", path);
+  std::vector<Envelope> requests;
+  std::thread server([listener, &requests] {
+    const int connection = accept(listener, nullptr, nullptr);
+    require(connection >= 0, "display failure accept");
+    Envelope request;
+    while (readFrame(connection, request)) {
+      requests.push_back(request);
+      auto response = responseFor(request);
+      auto *state = response.mutable_response()->mutable_state_response();
+      state->set_reset(true);
+      state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+      if (request.request().payload_case() == Request::kKeyEvent) {
+        state->set_consumed(true);
+        // No valid UTF-16 offset reaches this scalar cursor, so the local
+        // marked text cannot be applied.
+        state->set_preedit("あ");
+        state->set_preedit_cursor(5);
+      }
+      writeFrame(connection, response);
+    }
+    close(connection);
+    close(listener);
+  });
+  BKDaemonConnection *connection =
+      [[BKDaemonConnection alloc] initWithSocketPath:beankey::macos::string(path)
+                                            launcher:^BOOL {
+                                              return YES;
+                                            }];
+  waitReady(connection);
+  BKInputSession *session =
+      [[BKInputSession alloc] initWithConnection:connection];
+  BKHeadlessTextClient *client = [[BKHeadlessTextClient alloc] init];
+  client.documentText = @"";
+  client.selection = NSMakeRange(0, 0);
+  [session activate];
+  require(![session handleEvent:key(kVK_ANSI_A, @"a") client:client],
+          "a local display failure returns the key");
+  require(!client.hasMarkedText && client.documentText.length == 0,
+          "the unappliable preedit is never displayed");
+  require(connection.ready,
+          "a local display failure keeps the shared transport usable");
+  [connection disconnect];
+  server.join();
+
+  require(requests.size() == 3 &&
+              requests[0].request().payload_case() == Request::kStartSession &&
+              requests[1].request().payload_case() == Request::kKeyEvent &&
+              requests[2].request().payload_case() == Request::kEndSession,
+          "a discarded local session ends the live daemon session first");
+  require(!requests[2].request().end_session().commit_composition(),
+          "the discarded session ends without committing");
+  for (std::size_t i = 0; i < requests.size(); ++i)
+    require(requests[i].request().payload_case() !=
+                    Request::kCommitComposition &&
+                requests[i].session_id() == requests[0].session_id() &&
+                requests[i].request_id() == i + 1,
+            "a failed local display never commits and keeps request order");
+  require(unlink(path.c_str()) == 0 && rmdir(pattern.data()) == 0,
+          "remove display failure socket directory");
+}
+
 int main() {
   @autoreleasepool {
     offsetsTest();
     sessionTest();
     sharedConnectionIsolationTest();
+    displayFailureEndsSessionTest();
   }
   return 0;
 }

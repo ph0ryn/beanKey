@@ -63,7 +63,7 @@ v2::SurroundingText surroundingText(id<IMKTextInput> client) {
   if (!text || actual.location == NSNotFound ||
       actual.location > selection.location)
     return result;
-  const NSUInteger anchor = selection.location - actual.location;
+  NSUInteger anchor = selection.location - actual.location;
   if (anchor > text.length || selection.length > text.length - anchor)
     return result;
   NSUInteger cursor = anchor + selection.length;
@@ -73,6 +73,22 @@ v2::SurroundingText surroundingText(id<IMKTextInput> client) {
                                 withString:@""];
     cursor = anchor;
   }
+  // A fixed code-unit window can start or end inside a surrogate pair. An
+  // orphaned half would make scalarOffset reject every offset in the slice, so
+  // pull the window inwards instead.
+  if (text.length &&
+      CFStringIsSurrogateLowCharacter([text characterAtIndex:0])) {
+    // The selection itself starts inside a pair: no offset of this slice is
+    // trustworthy, so report it as unavailable.
+    if (anchor == 0)
+      return result;
+    text = [text substringFromIndex:1];
+    --anchor;
+    --cursor;
+  }
+  if (text.length &&
+      CFStringIsSurrogateHighCharacter([text characterAtIndex:text.length - 1]))
+    text = [text substringToIndex:text.length - 1];
   const auto scalarCursor = scalarOffset(text, cursor);
   const auto scalarAnchor = scalarOffset(text, anchor);
   if (!scalarCursor || !scalarAnchor || !text.UTF8String)

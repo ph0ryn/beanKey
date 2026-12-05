@@ -61,6 +61,20 @@ using namespace beankey;
   [_connection disconnect];
   [self clear];
 }
+// A session whose state could not be applied locally is dropped, but the
+// shared transport stays alive: the daemon keeps its own session until it is
+// ended, so end it without committing instead of leaving an orphaned
+// composition behind.
+- (void)abandon {
+  if (!_sessionId.empty() && _generation == _connection.generation &&
+      _connection.ready) {
+    auto request = [self envelope];
+    request.mutable_request()->mutable_end_session()->set_commit_composition(
+        false);
+    [_connection request:request];
+  }
+  [self clear];
+}
 - (BOOL)applyEnvelope:(const std::optional<v2::Envelope> &)envelope {
   if (!envelope ||
       envelope->body_case() != v2::Envelope::kResponse ||
@@ -102,7 +116,7 @@ using namespace beankey;
   if (![self applyEnvelope:result.envelope]) {
     // A local presentation failure invalidates this session only; the shared
     // transport and other windows stay usable.
-    [self clear];
+    [self abandon];
     return NO;
   }
   return YES;
@@ -118,7 +132,7 @@ using namespace beankey;
     return NO;
   }
   if (![self applyEnvelope:result.envelope]) {
-    [self clear];
+    [self abandon];
     return NO;
   }
   // A valid response may legitimately leave the key unconsumed (idle

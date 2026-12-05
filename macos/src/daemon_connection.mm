@@ -1,5 +1,21 @@
 #include "daemon_connection.h"
+#include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <memory>
+
+namespace {
+// Cancellation token shared with one background preparation attempt.
+// `disconnect` sets it so a preparation that outlived its caller stops waiting
+// and never restarts the daemon on its own.
+struct PreparationCancellation {
+  std::atomic<bool> cancelled{false};
+};
+// `ensureConnected` cannot be interrupted, so a preparation is retried in short
+// slices and observes cancellation between them.
+constexpr auto kPreparationSlice = std::chrono::milliseconds(100);
+constexpr auto kStartupTimeout = std::chrono::seconds(30);
+} // namespace
 
 @implementation BKDaemonConnection {
   std::shared_ptr<beankey::Client> _client;
@@ -9,6 +25,7 @@
   NSUInteger _generation;
   NSUInteger _preparationAttempt;
   NSTimeInterval _retryAfter;
+  std::shared_ptr<PreparationCancellation> _cancellation;
 }
 + (NSString *)configurationPathForSupport:(NSString *)support {
   NSString *configPath =
@@ -136,18 +153,45 @@
     return;
   _preparing = YES;
   const NSUInteger attempt = ++_preparationAttempt;
+  const auto cancellation = std::make_shared<PreparationCancellation>();
+  _cancellation = cancellation;
   const NSUInteger generation = _generation;
   const auto client = std::make_shared<beankey::Client>(_socketPath.UTF8String);
   BOOL (^launch)(void) = _launcher;
   dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    const bool connected = client->ensureConnected(
-        [launch] { return launch() ? true : false; }, std::chrono::seconds(30));
+    bool connected = false;
+    bool launched = false;
+    bool startable = true;
+    const auto deadline = std::chrono::steady_clock::now() + kStartupTimeout;
+    while (!cancellation->cancelled.load()) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline)
+        break;
+      const auto remaining =
+          std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+      connected = client->ensureConnected(
+          [&] {
+            // Cancelling aborts the wait before anything is started, whereas a
+            // daemon already started by an earlier slice is still awaited.
+            if (cancellation->cancelled.load())
+              return false;
+            if (launched)
+              return startable;
+            launched = true;
+            startable = launch ? launch() : false;
+            return startable;
+          },
+          std::min(remaining, kPreparationSlice));
+      // A launcher that cannot start a daemon never will, so stop waiting.
+      if (connected || !startable)
+        break;
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
       // A newer preparation attempt supersedes this one; never clear its flag.
       if (attempt != self->_preparationAttempt)
         return;
       self->_preparing = NO;
-      if (generation != self->_generation)
+      if (cancellation->cancelled.load() || generation != self->_generation)
         return;
       if (connected) {
         self->_client = client;
@@ -185,6 +229,15 @@
   return result;
 }
 - (void)disconnect {
+  NSAssert([NSThread isMainThread],
+           @"IPC disconnection is main-thread confined");
+  // A preparation that outlived this disconnect must stop waiting and must not
+  // connect later: that stale client would look like the last connected one
+  // leaving and could shut down a daemon the next preparation just started.
+  if (_cancellation) {
+    _cancellation->cancelled.store(true);
+    _cancellation.reset();
+  }
   if (_client) {
     _client->disconnect();
     _client.reset();

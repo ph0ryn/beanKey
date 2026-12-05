@@ -1,9 +1,16 @@
+#include "daemon_connection.h"
 #include "key_event.h"
 #include "text_input.h"
 #import <Carbon/Carbon.h>
 #include <array>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
+#include <poll.h>
+#include <string>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 void require(bool value, const char *message) {
   if (!value) {
@@ -24,6 +31,135 @@ NSEvent *event(unsigned short code, NSString *characters, NSString *raw,
                          isARepeat:NO
                            keyCode:code];
 }
+// Answer the surrounding-text queries the same way an IMK client would.
+@interface BKTestDocument : NSObject
+@property(nonatomic, copy) NSString *string;
+@property(nonatomic) NSRange selectedRange;
+@property(nonatomic) NSRange markedRange;
+@end
+@implementation BKTestDocument
+- (NSString *)stringFromRange:(NSRange)range
+                  actualRange:(NSRangePointer)actual {
+  if (range.location > self.string.length)
+    return nil;
+  *actual = NSIntersectionRange(range, NSMakeRange(0, self.string.length));
+  return [self.string substringWithRange:*actual];
+}
+@end
+
+BOOL waitFor(BOOL (^condition)(void), NSTimeInterval timeout) {
+  NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout];
+  while (!condition() && deadline.timeIntervalSinceNow > 0)
+    [[NSRunLoop currentRunLoop]
+        runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+  return condition();
+}
+NSString *repeated(NSString *unit, NSUInteger count) {
+  NSMutableString *text = [NSMutableString string];
+  for (NSUInteger index = 0; index < count; ++index)
+    [text appendString:unit];
+  return text;
+}
+NSString *emoji() {
+  const unichar pair[] = {0xd83d, 0xde00}; // U+1F600
+  return [NSString stringWithCharacters:pair length:2];
+}
+// A fixed 1024 code unit window must never hand the daemon an isolated
+// surrogate, which would invalidate every offset in the surrounding text.
+void surroundingTextBoundaryTest() {
+  using namespace beankey;
+  BKTestDocument *document = [[BKTestDocument alloc] init];
+  document.markedRange = NSMakeRange(NSNotFound, NSNotFound);
+
+  // Both edges of the window split a pair: the leading low surrogate lands on
+  // selection.location - 1024 and the trailing high surrogate on the last
+  // lookahead code unit.
+  {
+    NSMutableString *text = [NSMutableString string];
+    [text appendString:@"ab"];
+    [text appendString:emoji()];               // 2 = high, 3 = low
+    [text appendString:repeated(@"あ", 2046)]; // 4 ... 2049
+    [text appendString:emoji()];               // 2050 = high, 2051 = low
+    document.string = text;
+    document.selectedRange = NSMakeRange(1027, 0); // window starts at index 3
+    const auto result = macos::surroundingText((id<IMKTextInput>)document);
+    require(result.available(), "a split surrogate pair must not hide the text");
+    require(result.text() == repeated(@"あ", 2046).UTF8String,
+            "orphaned surrogate halves are trimmed from both window edges");
+    require(result.anchor() == 1023 && result.cursor() == 1023,
+            "offsets follow the code unit dropped from the window start");
+  }
+
+  // Only the trailing edge splits a pair, so the payload stays valid UTF-8
+  // while the anchor keeps its distance from the selection.
+  {
+    NSMutableString *text = [NSMutableString string];
+    [text appendString:repeated(@"a", 2047)];
+    [text appendString:emoji()]; // 2047 = high, 2048 = low
+    document.string = text;
+    document.selectedRange = NSMakeRange(1024, 0); // window starts at index 0
+    const auto result = macos::surroundingText((id<IMKTextInput>)document);
+    require(result.available() &&
+                result.text() == repeated(@"a", 2047).UTF8String &&
+                result.anchor() == 1024 && result.cursor() == 1024,
+            "a trailing high surrogate is dropped without shifting offsets");
+  }
+}
+// A cancelled prepare must stop polling for the daemon: a stale client that
+// connects and immediately disappears looks like the last client leaving and
+// shuts down the daemon the replacement attempt just started.
+void prepareCancellationTest() {
+  std::array<char, 64> pattern{};
+  std::strcpy(pattern.data(), "/private/tmp/beankey-macos-prepare.XXXXXX");
+  require(mkdtemp(pattern.data()) != nullptr, "temporary prepare directory");
+  const std::string path = std::string(pattern.data()) + "/test.sock";
+  __block int launches = 0;
+  BKDaemonConnection *connection = [[BKDaemonConnection alloc]
+      initWithSocketPath:[NSString stringWithUTF8String:path.c_str()]
+                launcher:^BOOL {
+                  ++launches;
+                  return YES;
+                }];
+  [connection prepare];
+  require(waitFor(^{
+            return launches > 0;
+          }, 5.0),
+          "the first attempt reaches the launcher");
+  [connection disconnect];
+  require(!connection.ready, "disconnect cancels the pending attempt");
+  // Let a cancelled attempt notice the cancellation before the daemon appears,
+  // so only a still-polling preparation can reach the socket below.
+  [[NSRunLoop currentRunLoop]
+      runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.5]];
+  const int listener = socket(AF_UNIX, SOCK_STREAM, 0);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  std::strcpy(address.sun_path, path.c_str());
+  require(listener >= 0 &&
+              bind(listener, reinterpret_cast<sockaddr *>(&address),
+                   sizeof(address)) == 0 &&
+              listen(listener, 1) == 0,
+          "prepare listener");
+  bool connected = false;
+  for (int attempt = 0; attempt < 100 && !connected; ++attempt) {
+    pollfd pending{listener, POLLIN, 0};
+    connected = poll(&pending, 1, 0) > 0;
+    [[NSRunLoop currentRunLoop]
+        runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+  }
+  require(!connected, "a cancelled preparation never connects");
+  [connection prepare];
+  require(waitFor(^{
+            return connection.ready;
+          }, 5.0),
+          "a replacement attempt starts immediately after disconnect");
+  require(launches == 1, "a cancelled attempt never restarts the daemon");
+  [connection disconnect];
+  close(listener);
+  unlink(path.c_str());
+  rmdir(pattern.data());
+}
+
 void controlShortcuts() {
   using namespace beankey::v2;
   struct Shortcut {
@@ -101,6 +237,8 @@ int main() {
   @autoreleasepool {
     using namespace beankey;
     controlShortcuts();
+    surroundingTextBoundaryTest();
+    prepareCancellationTest();
     NSString *text = @"a日本😀e\u0301👩‍💻";
     require(macos::utf16Offset(text, 4) == 5,
             "Unicode scalar offsets must include surrogate pairs");

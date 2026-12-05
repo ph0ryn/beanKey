@@ -36,6 +36,10 @@
   [_session deactivate:self.client];
 }
 - (NSMenu *)menu {
+  // The learning flags are only known after StartSession. Refresh them from the
+  // menu path, which is a user action and never part of activation, so no
+  // synchronous text-client query is added to the Chromium-sensitive path.
+  [_session refreshLearningAvailability];
   NSMenu *menu = [[NSMenu alloc] initWithTitle:@"beanKey"];
   NSMenuItem *reset = [menu addItemWithTitle:@"学習データを消去"
                                       action:@selector(resetLearning:)

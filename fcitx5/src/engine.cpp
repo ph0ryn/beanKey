@@ -419,13 +419,14 @@ bool BeanKeyState::apply(const beankey::v2::StateResponse &state) {
   auto candidates = makeCandidateList(selecting);
   if (selecting) {
     candidates->setSelectionKey(Key::keyListFromString("1 2 3 4 5 6 7 8 9"));
-  } else {
-    candidateWindowStart_ = 0;
   }
   candidates->setActionableImpl(std::make_unique<BeanKeyCandidateActions>(
       learningWritable_, lmTypoAvailable_));
   selectedCandidate_ = state.selected_candidate();
-  if (selecting && selectedCandidate_ >= 0) {
+  const int candidateCount = state.candidates_size();
+  if (!selecting || candidateCount == 0) {
+    candidateWindowStart_ = 0;
+  } else if (selectedCandidate_ >= 0) {
     const auto windowEnd =
         candidateWindowStart_ + static_cast<int>(kCandidatePageSize);
     if (selectedCandidate_ < candidateWindowStart_) {
@@ -434,6 +435,14 @@ bool BeanKeyState::apply(const beankey::v2::StateResponse &state) {
       candidateWindowStart_ =
           selectedCandidate_ - static_cast<int>(kCandidatePageSize) + 1;
     }
+    // The daemon may shrink the list while the window is retained, so the
+    // first row must stay inside the current candidate count.
+    candidateWindowStart_ =
+        std::clamp<std::int32_t>(candidateWindowStart_, 0, candidateCount - 1);
+  } else if (candidateWindowStart_ >= candidateCount) {
+    // Without a selection, keeping an out-of-range start would render an empty
+    // list after the candidates shrank.
+    candidateWindowStart_ = 0;
   }
   const auto candidateWindowEnd =
       candidateWindowStart_ + static_cast<int>(kCandidatePageSize);
@@ -454,6 +463,8 @@ bool BeanKeyState::apply(const beankey::v2::StateResponse &state) {
   }
 
   auto &panel = inputContext_->inputPanel();
+  const bool clientPreedit =
+      inputContext_->capabilityFlags().test(CapabilityFlag::Preedit);
   if (state.preedit().empty()) {
     panel.setPreedit(Text());
     panel.setClientPreedit(Text());
@@ -471,8 +482,15 @@ bool BeanKeyState::apply(const beankey::v2::StateResponse &state) {
                      TextFormatFlag::Underline);
     }
     preedit.setCursor(byteOffset(state.preedit(), state.preedit_cursor()));
-    panel.setPreedit(preedit);
-    panel.setClientPreedit(preedit);
+    if (clientPreedit) {
+      // The client renders the composition inline; drawing it in the panel too
+      // would show the same preedit twice.
+      panel.setClientPreedit(preedit);
+      panel.setPreedit(Text());
+    } else {
+      panel.setPreedit(preedit);
+      panel.setClientPreedit(Text());
+    }
   }
   if (window == beankey::v2::CANDIDATE_WINDOW_HIDDEN ||
       candidates->size() == 0) {
@@ -602,6 +620,9 @@ BeanKeyEngine::BeanKeyEngine(Instance *instance, BeanKeyEngineOptions options)
 }
 
 BeanKeyEngine::~BeanKeyEngine() {
+  // A callback posted from the preparation thread checks this first, so it
+  // can never reach a destroyed engine even if it was already queued.
+  alive_->store(false);
   preparationThread_.request_stop();
   if (preparationThread_.joinable()) {
     preparationThread_.join();
@@ -662,8 +683,7 @@ bool BeanKeyEngine::ensureConnected() {
     return false;
   }
   // Keep an already-running daemon's first key synchronous, but never wait here.
-  if (client_->ensureConnected([] { return true; },
-                                std::chrono::milliseconds(0))) {
+  if (client_->tryConnect()) {
     ++connectionGeneration_;
     return true;
   }
@@ -676,22 +696,27 @@ bool BeanKeyEngine::ensureConnected() {
                 "--runtime-root", runtimeRoot_, "--learning-directory",
                 learningDirectory_});
   auto prepared = std::make_shared<beankey::Client>(socketPath(runtimeRoot_));
-  preparationThread_ = std::jthread([this, prepared](std::stop_token stop) {
+  const auto alive = alive_;
+  preparationThread_ = std::jthread([this, prepared, alive](std::stop_token stop) {
     const auto deadline =
         std::chrono::steady_clock::now() + options_.startupTimeout;
     bool ready = false;
     while (!stop.stop_requested() &&
            std::chrono::steady_clock::now() < deadline) {
-      if (prepared->ensureConnected([] { return true; },
-                                        std::chrono::milliseconds(0))) {
+      if (prepared->tryConnect()) {
         ready = true;
         break;
       }
       std::this_thread::sleep_for(options_.startupPollInterval);
     }
-    if (!stop.stop_requested()) {
-      preparationDispatcher_.schedule([this, prepared, ready] {
-        preparationThread_.join();
+    if (!stop.stop_requested() && alive->load()) {
+      preparationDispatcher_.schedule([this, prepared, ready, alive] {
+        if (!alive->load()) {
+          return;
+        }
+        if (preparationThread_.joinable()) {
+          preparationThread_.join();
+        }
         preparing_ = false;
         if (ready) {
           client_ = prepared;

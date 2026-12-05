@@ -39,9 +39,28 @@ std::array<std::uint8_t, 5> encodeLength(std::size_t size,
   return encoded;
 }
 
+int configureSocket(int descriptor) {
+#if defined(SO_NOSIGPIPE)
+  // Linux suppresses SIGPIPE per send() with MSG_NOSIGNAL, while the BSD
+  // sockets used by macOS need the socket-level option. Set it everywhere it
+  // exists so a peer closing mid-write never kills the frontend.
+  const int enabled = 1;
+  if (setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled,
+                 sizeof(enabled)) != 0) {
+    const int error = errno;
+    close(descriptor);
+    errno = error;
+    return -1;
+  }
+#endif
+  return descriptor;
+}
+
 int createNonblockingUnixSocket() {
 #if defined(SOCK_CLOEXEC) && defined(SOCK_NONBLOCK)
-  return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  const int descriptor = socket(
+      AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  return descriptor < 0 ? -1 : configureSocket(descriptor);
 #else
   const int descriptor = socket(AF_UNIX, SOCK_STREAM, 0);
   if (descriptor < 0) {
@@ -57,7 +76,7 @@ int createNonblockingUnixSocket() {
     errno = error;
     return -1;
   }
-  return descriptor;
+  return configureSocket(descriptor);
 #endif
 }
 
@@ -106,6 +125,15 @@ bool Client::ensureConnected(const std::function<bool()> &launchDaemon,
     std::this_thread::sleep_for(std::chrono::milliseconds(25));
   }
   return false;
+}
+
+bool Client::tryConnect() {
+  if (connected()) {
+    return true;
+  }
+  const auto deadline =
+      std::chrono::steady_clock::now() + kMinimumConnectBudget;
+  return connectOnce(deadline) == IoStatus::Ok;
 }
 
 ClientResponse Client::request(const v2::Envelope &request,

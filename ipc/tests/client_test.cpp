@@ -148,6 +148,32 @@ int main() {
   const std::string socketPath = std::string(directory) + "/daemon.sock";
   sockaddr_un address{};
 
+  // The error model only accepts a state response. A retained correlated
+  // protocol envelope is still a protocol failure, and an empty response or a
+  // disconnected request is never ok.
+  {
+    ClientResponse response;
+    assert(!response.ok());
+    response.envelope.emplace();
+    assert(!response.ok());
+    response.envelope->mutable_response()->mutable_state_response();
+    assert(response.ok());
+    response.envelope->mutable_response()->mutable_protocol_error()->set_code(
+        beankey::v2::ProtocolError::CODE_UNKNOWN_SESSION);
+    assert(response.envelope->response().has_protocol_error());
+    assert(!response.ok());
+    response.kind = ClientErrorKind::Protocol;
+    assert(!response.ok());
+
+    Client disconnected(socketPath);
+    const auto reply = disconnected.request(
+        makeRequest(1, "not-connected"), std::chrono::milliseconds(10));
+    assert(reply.kind == ClientErrorKind::Transport);
+    assert(reply.connectionLevel);
+    assert(!reply.error.has_value());
+    assert(!reply.ok());
+  }
+
   // A successful request returns the response envelope and keeps the socket.
   {
     const int listener = openListener(socketPath, address);
@@ -370,6 +396,24 @@ int main() {
     assert(reply.ok());
     server.join();
     client.disconnect();
+    assert(unlink(socketPath.c_str()) == 0);
+  }
+
+  // tryConnect() performs one bounded attempt without a launcher, and reuses
+  // an already connected transport.
+  {
+    Client missing(socketPath);
+    assert(!missing.tryConnect());
+    assert(!missing.connected());
+
+    const int listener = openListener(socketPath, address);
+    Client client(socketPath);
+    assert(client.tryConnect());
+    assert(client.connected());
+    assert(client.tryConnect());
+    client.disconnect();
+    assert(!client.connected());
+    close(listener);
     assert(unlink(socketPath.c_str()) == 0);
   }
 

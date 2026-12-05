@@ -1,3 +1,4 @@
+#include "candidate_panel.h"
 #include "input_session.h"
 #include "text_input.h"
 #import <Carbon/Carbon.h>
@@ -620,12 +621,202 @@ static void displayFailureEndsSessionTest() {
           "remove display failure socket directory");
 }
 
+// The menu must reflect learning availability and reset learning before the
+// first key has attached a text client. Starting the session from that path
+// must not query a text client.
+static void learningMenuTest() {
+  std::array<char, 64> pattern{};
+  std::string path;
+  const int listener = createListener(
+      pattern, "/private/tmp/beankey-macos-learning.XXXXXX", path);
+  std::vector<Envelope> requests;
+  std::thread server([listener, &requests] {
+    const int connection = accept(listener, nullptr, nullptr);
+    require(connection >= 0, "learning menu accept");
+    Envelope request;
+    while (readFrame(connection, request)) {
+      requests.push_back(request);
+      auto response = responseFor(request);
+      auto *state = response.mutable_response()->mutable_state_response();
+      state->set_consumed(true);
+      state->set_reset(true);
+      state->set_learning_available(true);
+      state->set_learning_writable(true);
+      state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+      writeFrame(connection, response);
+    }
+    close(connection);
+    close(listener);
+  });
+  BKDaemonConnection *connection =
+      [[BKDaemonConnection alloc] initWithSocketPath:beankey::macos::string(path)
+                                            launcher:^BOOL {
+                                              return YES;
+                                            }];
+  waitReady(connection);
+  BKInputSession *session =
+      [[BKInputSession alloc] initWithConnection:connection];
+  [session refreshLearningAvailability];
+  require(session.learningAvailable,
+          "learning availability is known before the first key");
+  [session resetLearning];
+  [connection disconnect];
+  server.join();
+
+  require(requests.size() == 2 &&
+              requests[0].request().payload_case() == Request::kStartSession &&
+              !requests[0]
+                   .request()
+                   .start_session()
+                   .surrounding_text()
+                   .available() &&
+              requests[1].request().payload_case() == Request::kResetLearning,
+          "the menu path starts and resets learning without a text client");
+  require(unlink(path.c_str()) == 0 && rmdir(pattern.data()) == 0,
+          "remove learning menu socket directory");
+}
+
+// Digit selection must ignore Shift like Fcitx5, and stale candidate rows must
+// never reach the daemon.
+static void candidateGuardTest() {
+  std::array<char, 64> pattern{};
+  std::string path;
+  const int listener = createListener(
+      pattern, "/private/tmp/beankey-macos-candidates.XXXXXX", path);
+  std::vector<Envelope> requests;
+  std::thread server([listener, &requests] {
+    const int connection = accept(listener, nullptr, nullptr);
+    require(connection >= 0, "candidate guard accept");
+    Envelope request;
+    while (readFrame(connection, request)) {
+      requests.push_back(request);
+      const auto payload = request.request().payload_case();
+      auto response = responseFor(request);
+      auto *state = response.mutable_response()->mutable_state_response();
+      if (payload == Request::kKeyEvent) {
+        state->set_consumed(true);
+        state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_SELECTING);
+        state->set_selected_candidate(0);
+        for (int index = 0; index < 2; ++index) {
+          auto *candidate = state->add_candidates();
+          candidate->set_text(index == 0 ? "一" : "二");
+          candidate->set_index(static_cast<uint32_t>(index));
+          candidate->set_is_regular(true);
+        }
+      } else if (payload == Request::kStartSession) {
+        state->set_consumed(false);
+      } else {
+        state->set_consumed(true);
+        state->set_reset(true);
+        state->set_candidate_window(beankey::v2::CANDIDATE_WINDOW_HIDDEN);
+      }
+      writeFrame(connection, response);
+    }
+    close(connection);
+    close(listener);
+  });
+  BKDaemonConnection *connection =
+      [[BKDaemonConnection alloc] initWithSocketPath:beankey::macos::string(path)
+                                            launcher:^BOOL {
+                                              return YES;
+                                            }];
+  waitReady(connection);
+  BKInputSession *session =
+      [[BKInputSession alloc] initWithConnection:connection];
+  BKHeadlessTextClient *client = [[BKHeadlessTextClient alloc] init];
+  require([session handleEvent:key(kVK_ANSI_A, @"a") client:client],
+          "candidate guard input");
+  require(![session selectCandidate:9],
+          "a stale candidate index must be ignored");
+  require(requests.size() == 2, "a stale candidate index sends no request");
+  require([session selectCandidate:1], "a live candidate index selects");
+  require(requests.size() == 3 &&
+              requests[2].request().payload_case() ==
+                  Request::kSelectCandidate &&
+              requests[2].request().select_candidate().index() == 1,
+          "the live candidate index is sent exactly once");
+  require(![session selectCandidate:0],
+          "an index from the previous list is stale after a reset");
+  require(requests.size() == 3,
+          "a stale candidate index after reset sends no request");
+
+  require([session handleEvent:key(kVK_ANSI_A, @"a") client:client],
+          "input before the shifted digit");
+  require([session handleEvent:key(kVK_ANSI_1, @"1",
+                                   NSEventModifierFlagShift, @"1")
+                             client:client],
+          "Shift+1 is forwarded as text input");
+  require(requests.size() == 5 &&
+              requests[4].request().payload_case() == Request::kKeyEvent &&
+              requests[4].request().key_event().input() == "1" &&
+              requests[4].request().key_event().shift(),
+          "Shift+1 must not select a candidate");
+
+  [session forgetCandidate:1];
+  require(requests.size() == 6 &&
+              requests[5].request().payload_case() ==
+                  Request::kForgetCandidate &&
+              requests[5].request().forget_candidate().index() == 1,
+          "a live forget index is sent");
+  [session forgetCandidate:7];
+  require(requests.size() == 6,
+          "a stale forget index sends no request");
+
+  [connection disconnect];
+  server.join();
+  require(unlink(path.c_str()) == 0 && rmdir(pattern.data()) == 0,
+          "remove candidate guard socket directory");
+}
+
+// A retained candidate window must stay inside a shrunken list so the panel
+// never renders empty rows.
+static void candidateWindowClampTest() {
+  BKCandidatePanel *panel = [[BKCandidatePanel alloc] init];
+  BKHeadlessTextClient *client = [[BKHeadlessTextClient alloc] init];
+  client.documentText = @"";
+  client.selection = NSMakeRange(0, 0);
+
+  beankey::v2::StateResponse wide;
+  wide.set_candidate_window(beankey::v2::CANDIDATE_WINDOW_SELECTING);
+  wide.set_selected_candidate(19);
+  for (int index = 0; index < 20; ++index) {
+    auto *candidate = wide.add_candidates();
+    candidate->set_text("候補" + std::to_string(index));
+    candidate->set_index(static_cast<uint32_t>(index));
+    candidate->set_is_regular(true);
+  }
+  [panel showState:wide client:client];
+  const auto revealed = [panel candidateForDigit:0];
+  require(revealed && *revealed == 11,
+          "selection reveals the expected candidate window");
+
+  beankey::v2::StateResponse shrunk;
+  shrunk.set_candidate_window(beankey::v2::CANDIDATE_WINDOW_SELECTING);
+  shrunk.set_selected_candidate(-1);
+  for (int index = 0; index < 3; ++index) {
+    auto *candidate = shrunk.add_candidates();
+    candidate->set_text("縮小" + std::to_string(index));
+    candidate->set_index(static_cast<uint32_t>(index));
+    candidate->set_is_regular(true);
+  }
+  [panel showState:shrunk client:client];
+  const auto first = [panel candidateForDigit:0];
+  require(first && *first == 0,
+          "a shrunken list without selection resets the window to the first row");
+  require(![panel candidateForDigit:3],
+          "the shrunken window has only three rows");
+  [panel reset];
+}
+
 int main() {
   @autoreleasepool {
     offsetsTest();
     sessionTest();
     sharedConnectionIsolationTest();
     displayFailureEndsSessionTest();
+    learningMenuTest();
+    candidateGuardTest();
+    candidateWindowClampTest();
   }
   return 0;
 }

@@ -257,10 +257,18 @@ static CGFloat labelWidth(NSString *text, NSFont *font) {
       state.candidate_window() == v2::CANDIDATE_WINDOW_SELECTING ||
       state.candidate_window() == v2::CANDIDATE_WINDOW_TYPO_CORRECTION;
   _selecting = selecting;
-  if (!_selecting)
+  const int candidateCount = state.candidates_size();
+  if (!_selecting || candidateCount == 0) {
     _windowStart = 0;
-  else if (state.selected_candidate() >= 0)
+  } else if (state.selected_candidate() >= 0) {
     [self revealSelection:state.selected_candidate()];
+    // The daemon may shrink the list while the window is retained, so the
+    // first row must stay inside the current candidate count.
+    _windowStart = std::clamp(_windowStart, 0, candidateCount - 1);
+  } else if (_windowStart >= candidateCount) {
+    // Without a selection, keeping an out-of-range start would hide every row.
+    _windowStart = 0;
+  }
   _indices.clear();
   NSMutableArray *rows = [NSMutableArray array];
   NSMutableArray *annotations = [NSMutableArray array];

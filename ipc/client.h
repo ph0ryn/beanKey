@@ -26,10 +26,12 @@ struct ClientResponse {
   // request's own session. Callers must discard the shared Client.
   bool connectionLevel = false;
 
+  // Only a transport-level success carrying a state response is usable.
+  // Protocol errors always set `kind` to Protocol, so they are never ok even
+  // when the correlated envelope is retained for the caller.
   bool ok() const {
     return kind == ClientErrorKind::None && envelope.has_value() &&
-           (envelope->response().has_state_response() ||
-            envelope->response().has_protocol_error());
+           envelope->response().has_state_response();
   }
 };
 
@@ -48,6 +50,10 @@ public:
   // example a missing configuration file); that aborts the wait immediately.
   bool ensureConnected(const std::function<bool()> &launchDaemon,
                        std::chrono::milliseconds startupTimeout);
+  // Makes one bounded connection attempt without starting a daemon or waiting
+  // for a startup timeout. Callers poll this instead of passing a no-op
+  // launcher to ensureConnected().
+  bool tryConnect();
   ClientResponse request(const v2::Envelope &request,
                          std::chrono::milliseconds timeout);
   void disconnect();

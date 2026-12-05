@@ -878,6 +878,18 @@ int main() {
                    "the recovered session did not compose") &&
             valid;
 
+    // A client without inline preedit support gets the panel preedit only, so
+    // the composition is never rendered twice.
+    inputContext.setCapabilityFlags(fcitx::CapabilityFlag::NoFlag);
+    valid = report(press(fcitx::Key(FcitxKey_a)),
+                   "input without inline preedit support was not accepted") &&
+            valid;
+    valid = report(inputContext.inputPanel().preedit().toString() == "かな" &&
+                       inputContext.inputPanel().clientPreedit().empty(),
+                   "a non-inline client must receive only the panel preedit") &&
+            valid;
+    inputContext.setCapabilityFlags(fcitx::CapabilityFlag::Preedit);
+
     fcitx::InputContextEvent switchEvent(
         &inputContext, fcitx::EventType::InputContextSwitchInputMethod);
     engine.deactivate(entry, switchEvent);

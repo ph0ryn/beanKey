@@ -5,6 +5,7 @@
 #include <fcitx/inputcontextproperty.h>
 #include <fcitx/inputmethodengine.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <memory>
@@ -106,6 +107,10 @@ private:
   std::uint64_t connectionGeneration_ = 0;
   EventDispatcher preparationDispatcher_;
   std::jthread preparationThread_;
+  // Shared with the preparation thread and its posted callback so neither can
+  // touch a destroyed engine.
+  std::shared_ptr<std::atomic<bool>> alive_ =
+      std::make_shared<std::atomic<bool>>(true);
   bool preparing_ = false;
   std::chrono::steady_clock::time_point retryAfter_{};
   FactoryFor<BeanKeyState> factory_;

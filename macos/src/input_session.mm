@@ -22,10 +22,10 @@ using namespace beankey;
     _panel = [[BKCandidatePanel alloc] init];
     __weak BKInputSession *weakSelf = self;
     _panel.selectCandidate = ^(uint32_t index) {
-      [weakSelf select:index];
+      [weakSelf selectCandidate:index];
     };
     _panel.forgetCandidate = ^(uint32_t index) {
-      [weakSelf forget:index];
+      [weakSelf forgetCandidate:index];
     };
     _panel.requestTypoCorrections = ^{
       [weakSelf requestTypos];
@@ -140,15 +140,24 @@ using namespace beankey;
   // session.
   return _state.consumed();
 }
-- (BOOL)select:(uint32_t)index {
-  if (!_textClient || ![self start])
+- (BOOL)hasCandidateIndex:(uint32_t)index {
+  for (const auto &candidate : _state.candidates())
+    if (candidate.index() == index)
+      return YES;
+  return NO;
+}
+- (BOOL)selectCandidate:(uint32_t)index {
+  // Only a candidate in the currently displayed state is selectable; a row
+  // that outlived its list must not reach the daemon (matches Fcitx5's
+  // candidateIndices_ guard).
+  if (!_textClient || ![self start] || ![self hasCandidateIndex:index])
     return NO;
   auto request = [self envelope];
   request.mutable_request()->mutable_select_candidate()->set_index(index);
   return [self send:request];
 }
-- (void)forget:(uint32_t)index {
-  if (!_textClient || ![self start])
+- (void)forgetCandidate:(uint32_t)index {
+  if (!_textClient || ![self start] || ![self hasCandidateIndex:index])
     return;
   auto request = [self envelope];
   request.mutable_request()->mutable_forget_candidate()->set_index(index);
@@ -161,8 +170,16 @@ using namespace beankey;
   request.mutable_request()->mutable_request_typo_corrections();
   [self send:request];
 }
+- (void)refreshLearningAvailability {
+  // `start` performs no text-client queries when none is attached, so the menu
+  // can learn the daemon learning flags without the activation-time queries
+  // that break Chromium.
+  static_cast<void>([self start]);
+}
 - (void)resetLearning {
-  if (!_textClient || ![self start])
+  // The menu command must work before the first key has attached a text
+  // client; starting the session is enough to send it.
+  if (![self start])
     return;
   auto request = [self envelope];
   request.mutable_request()->mutable_reset_learning();
@@ -183,14 +200,15 @@ using namespace beankey;
     return NO;
   }
   const auto forbidden = NSEventModifierFlagCommand |
-                         NSEventModifierFlagControl | NSEventModifierFlagOption;
+                         NSEventModifierFlagControl | NSEventModifierFlagOption |
+                         NSEventModifierFlagShift;
   NSString *text = event.characters;
   if (!(event.modifierFlags & forbidden) && text.length == 1 &&
       [text characterAtIndex:0] >= '1' && [text characterAtIndex:0] <= '9') {
     const auto index =
         [_panel candidateForDigit:[text characterAtIndex:0] - '1'];
     if (index)
-      return [self select:*index];
+      return [self selectCandidate:*index];
   }
   *key.mutable_surrounding_text() = macos::surroundingText(client);
   auto request = [self envelope];

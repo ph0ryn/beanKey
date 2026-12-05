@@ -2,6 +2,7 @@ use std::fs;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -51,15 +52,8 @@ fn required_environment(name: &str) -> String {
 
 #[test]
 fn converts_with_the_fixed_zenz_model_and_bundled_llama() {
-    let model_path = required_environment("BEANKEY_TEST_MODEL");
-    let mut engine = Engine::open_with_llama(dictionary_root(), model_path)
-        .expect("the fixed model and bundled llama.cpp must load");
-    engine.handle(envelope(
-        1,
-        Payload::StartSession(protocol::StartSession {
-            surrounding_text: None,
-        }),
-    ));
+    let mut engine = fixed_model_engine();
+    start_input_session(&mut engine);
 
     let first = engine.handle(envelope(
         2,
@@ -242,101 +236,166 @@ fn input_state(engine: &mut Engine, request_id: u64, text: &str) -> protocol::St
     )
 }
 
+/// Ordered, selectable view of the candidates exposed by a state response.
+fn visible_candidates(state: &protocol::StateResponse) -> Vec<(String, String, bool, u32)> {
+    state
+        .candidates
+        .iter()
+        .map(|candidate| {
+            (
+                candidate.text.clone(),
+                candidate.annotation.clone(),
+                candidate.is_regular,
+                candidate.index,
+            )
+        })
+        .collect()
+}
+
+fn reveal_candidates(engine: &mut Engine, request_id: u64, input: &str) -> protocol::StateResponse {
+    input_state(engine, request_id, input);
+    // Down requests neural rich candidates through the same public protocol
+    // action used by both frontends.
+    let state = state_response(
+        engine,
+        request_id + 1,
+        Payload::KeyEvent(protocol::KeyEvent {
+            action: protocol::UserAction::Down as i32,
+            ..Default::default()
+        }),
+    );
+    assert_eq!(state.input_state, protocol::InputState::Selecting as i32);
+    assert!(!state.candidates.is_empty());
+    state
+}
+
+fn assert_commit_cycle(
+    committed: &protocol::StateResponse,
+    composing: &protocol::StateResponse,
+    reset: &protocol::StateResponse,
+    expected_commit: &str,
+) {
+    assert_eq!(committed.commit, expected_commit);
+    assert!(committed.reset);
+    assert!(committed.preedit.is_empty());
+    assert!(committed.candidates.is_empty());
+    assert!(!composing.preedit.is_empty());
+    assert_eq!(
+        composing.input_state,
+        protocol::InputState::Composing as i32
+    );
+    assert!(reset.reset);
+    assert!(reset.preedit.is_empty());
+    assert!(reset.candidates.is_empty());
+    assert_eq!(reset.input_state, protocol::InputState::None as i32);
+    assert_eq!(
+        reset.candidate_window,
+        protocol::CandidateWindow::Hidden as i32
+    );
+}
+
+fn select_candidate_index(state: &protocol::StateResponse, candidate: &str) -> u32 {
+    state
+        .candidates
+        .iter()
+        .find(|visible| visible.text == candidate)
+        .unwrap_or_else(|| panic!("missing full candidate {candidate:?}"))
+        .index
+}
+
+/// Selects one candidate, starts the next composition, and resets the session.
+fn commit_and_reset(
+    engine: &mut Engine,
+    request_id: u64,
+    input: &str,
+    index: u32,
+) -> (
+    protocol::StateResponse,
+    protocol::StateResponse,
+    protocol::StateResponse,
+) {
+    let committed = state_response(
+        engine,
+        request_id,
+        Payload::SelectCandidate(protocol::SelectCandidate { index }),
+    );
+    let composing = input_state(engine, request_id + 1, input);
+    let reset = state_response(
+        engine,
+        request_id + 2,
+        Payload::ResetSession(protocol::ResetSession {}),
+    );
+    (committed, composing, reset)
+}
+
+const HISTORY_INPUTS: [(&str, &str); 3] =
+    [("はし", "箸"), ("てすと", "テスト"), ("かんじ", "漢字")];
+
+/// Rich candidates from a fresh engine for every history input.
+///
+/// Both traversals compare against this single computation instead of loading
+/// the model and running the same inference again. Each step still starts from
+/// a fresh engine so the baseline stays a pristine, history-free reference.
+fn reference_selections() -> &'static [protocol::StateResponse] {
+    static SELECTIONS: OnceLock<Vec<protocol::StateResponse>> = OnceLock::new();
+    SELECTIONS.get_or_init(|| {
+        HISTORY_INPUTS
+            .iter()
+            .map(|(input, expected_commit)| {
+                let mut reference = fixed_model_engine();
+                start_input_session(&mut reference);
+                let selected = reveal_candidates(&mut reference, 2, input);
+                let index = select_candidate_index(&selected, expected_commit);
+                let (committed, composing, reset) =
+                    commit_and_reset(&mut reference, 4, input, index);
+                assert_commit_cycle(&committed, &composing, &reset, expected_commit);
+                selected
+            })
+            .collect()
+    })
+}
+
 #[test]
 fn inference_history_preserves_rich_candidates_and_commits() {
-    let inputs = [("はし", "箸"), ("てすと", "テスト"), ("かんじ", "漢字")];
-    let mut reversed = inputs;
+    let references = reference_selections();
+    let mut reversed = HISTORY_INPUTS;
     reversed.reverse();
-    for inputs in [inputs, reversed] {
+    for inputs in [HISTORY_INPUTS, reversed] {
         let mut engine = fixed_model_engine();
         start_input_session(&mut engine);
         for (step, (input, expected_commit)) in inputs.into_iter().enumerate() {
             let request_id = 2 + u64::try_from(step).unwrap() * 5;
-            let mut reference = fixed_model_engine();
-            start_input_session(&mut reference);
-            let mut states = Vec::new();
-            for context in [&mut engine, &mut reference] {
-                input_state(context, request_id, input);
-                // Down requests neural rich candidates through the same public
-                // protocol action used by both frontends.
-                let state = state_response(
-                    context,
-                    request_id + 1,
-                    Payload::KeyEvent(protocol::KeyEvent {
-                        action: protocol::UserAction::Down as i32,
-                        ..Default::default()
-                    }),
-                );
-                assert_eq!(state.input_state, protocol::InputState::Selecting as i32);
-                assert!(!state.candidates.is_empty());
-                states.push(state);
-            }
-            let visible_candidates = |state: &protocol::StateResponse| {
-                state
-                    .candidates
-                    .iter()
-                    .map(|candidate| {
-                        (
-                            candidate.text.clone(),
-                            candidate.annotation.clone(),
-                            candidate.is_regular,
-                            candidate.index,
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            };
+            let selected = reveal_candidates(&mut engine, request_id, input);
+            let reference_index = HISTORY_INPUTS
+                .iter()
+                .position(|(candidate, _)| *candidate == input)
+                .expect("every history input has a cached reference");
+            let reference = &references[reference_index];
             // Scores may drift with KV allocation; the ordered choices and
             // their selection semantics must still match a fresh engine.
             assert_eq!(
-                visible_candidates(&states[0]),
-                visible_candidates(&states[1]),
+                visible_candidates(&selected),
+                visible_candidates(reference),
                 "candidate history changed {input:?}"
             );
-            assert_eq!(states[0].preedit, states[1].preedit);
-            assert_eq!(states[0].selected_candidate, states[1].selected_candidate);
-            assert_eq!(states[0].candidate_window, states[1].candidate_window);
-            let index = states[0]
-                .candidates
-                .iter()
-                .find(|candidate| candidate.text == expected_commit)
-                .unwrap_or_else(|| panic!("missing full candidate {expected_commit:?}"))
-                .index;
-            for context in [&mut engine, &mut reference] {
-                let committed = state_response(
-                    context,
-                    request_id + 2,
-                    Payload::SelectCandidate(protocol::SelectCandidate { index }),
-                );
-                assert_eq!(committed.commit, expected_commit);
-                assert!(committed.reset);
-                assert!(committed.preedit.is_empty());
-                assert!(committed.candidates.is_empty());
-                let composing = input_state(context, request_id + 3, input);
-                assert!(!composing.preedit.is_empty());
-                assert_eq!(
-                    composing.input_state,
-                    protocol::InputState::Composing as i32
-                );
-                let reset = state_response(
-                    context,
-                    request_id + 4,
-                    Payload::ResetSession(protocol::ResetSession {}),
-                );
-                assert!(reset.reset);
-                assert!(reset.preedit.is_empty());
-                assert!(reset.candidates.is_empty());
-                assert_eq!(reset.input_state, protocol::InputState::None as i32);
-                assert_eq!(
-                    reset.candidate_window,
-                    protocol::CandidateWindow::Hidden as i32
-                );
-            }
+            assert_eq!(selected.preedit, reference.preedit);
+            assert_eq!(selected.selected_candidate, reference.selected_candidate);
+            assert_eq!(selected.candidate_window, reference.candidate_window);
+            let index = select_candidate_index(&selected, expected_commit);
+            let (committed, composing, reset) =
+                commit_and_reset(&mut engine, request_id + 2, input, index);
+            assert_commit_cycle(&committed, &composing, &reset, expected_commit);
         }
     }
 }
 
 #[test]
 fn matches_the_fixed_upstream_full_conversion_regressions() {
+    // One engine and one session cover every sentence: each case resets the
+    // session instead of loading the model and its dictionary again.
+    let mut engine = fixed_model_engine();
+    start_input_session(&mut engine);
+    let mut request_id = 2;
     for (input, expected) in [
         (
             "はがいたいのでしかいにみてもらった",
@@ -355,9 +414,7 @@ fn matches_the_fixed_upstream_full_conversion_regressions() {
             "この文章は漢字変換が正確ということで話題の日本語入力システムを使って打ち込んでいます",
         ),
     ] {
-        let mut engine = fixed_model_engine();
-        start_input_session(&mut engine);
-        let state = input_state(&mut engine, 2, input);
+        let state = input_state(&mut engine, request_id, input);
         assert_eq!(
             state
                 .candidates
@@ -366,6 +423,15 @@ fn matches_the_fixed_upstream_full_conversion_regressions() {
             Some(expected),
             "fixed upstream top candidate diverged for {input}"
         );
+        let reset = state_response(
+            &mut engine,
+            request_id + 1,
+            Payload::ResetSession(protocol::ResetSession {}),
+        );
+        assert!(reset.reset);
+        assert!(reset.preedit.is_empty());
+        assert!(reset.candidates.is_empty());
+        request_id += 2;
     }
 }
 

@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use beankey_llama::{
     CONTEXT_TOKEN_LIMIT, FIXED_MICRO_BATCH_SIZE, LlamaContext, LlamaError, LlamaSequence,
 };
@@ -8,6 +10,45 @@ const PROMPTS: [&str; 4] = [
     "\u{ee02}前文脈\u{ee00}カンジ\u{ee01}漢字",
     "\u{ee00}これはテストです\u{ee01}",
 ];
+
+/// Isolated single-sequence reference logits for one prompt.
+///
+/// Every comparison against a pristine decode reuses these instead of loading
+/// another model and running the same reference prefill again.
+struct ReferenceLogits {
+    tokens: Vec<i32>,
+    batched: Vec<f32>,
+    cached: Vec<f32>,
+}
+
+/// Reference logits for [`PROMPTS`], computed once per model load.
+///
+/// Each prompt gets its own fresh context so it stays the same isolated
+/// baseline no matter which test or traversal asks for it first.
+fn reference_logits() -> &'static [ReferenceLogits] {
+    static REFERENCE_LOGITS: OnceLock<Vec<ReferenceLogits>> = OnceLock::new();
+    REFERENCE_LOGITS.get_or_init(|| {
+        PROMPTS
+            .iter()
+            .map(|prompt| {
+                let mut reference = fixed_context();
+                let tokens = reference.tokenize(prompt, true).unwrap();
+                // Match decode batch sizes, but use one sequence in the reference
+                // so it reuses its own prefix instead of sharing it from another
+                // sequence.
+                let batched = reference
+                    .logits(&tokens, 0, LlamaSequence::InputPrediction)
+                    .unwrap();
+                let cached = reference.next_logits(&tokens).unwrap();
+                ReferenceLogits {
+                    tokens,
+                    batched,
+                    cached,
+                }
+            })
+            .collect()
+    })
+}
 
 fn fixed_context() -> LlamaContext {
     let model = std::env::var("BEANKEY_TEST_MODEL")
@@ -81,8 +122,14 @@ fn assert_token_predictions(
     maximum_variation
 }
 
-fn compare_shared_prefix(context: &mut LlamaContext, prompt: &str, history: &str) -> f64 {
+fn compare_shared_prefix(context: &mut LlamaContext, prompt_index: usize, history: &str) -> f64 {
+    let prompt = PROMPTS[prompt_index];
+    let reference = &reference_logits()[prompt_index];
     let tokens = context.tokenize(prompt, true).unwrap();
+    assert_eq!(
+        tokens, reference.tokens,
+        "{history}: tokenization diverged for {prompt:?}"
+    );
     let vocabulary_size = context.vocabulary_size();
     let batched = context
         .logits(&tokens, 0, LlamaSequence::Evaluation)
@@ -97,17 +144,10 @@ fn compare_shared_prefix(context: &mut LlamaContext, prompt: &str, history: &str
         vocabulary_size,
     );
 
-    // Match decode batch sizes, but use one sequence in the reference so it
-    // reuses its own prefix instead of sharing it from another sequence.
-    let mut reference = fixed_context();
-    let fresh_batched = reference
-        .logits(&tokens, 0, LlamaSequence::InputPrediction)
-        .unwrap();
-    let fresh_cached = reference.next_logits(&tokens).unwrap();
     let mut maximum_variation = 0.0_f64;
     for (mode, actual, expected) in [
-        ("batched", &batched, &fresh_batched),
-        ("cached", &cached, &fresh_cached),
+        ("batched", &batched, &reference.batched),
+        ("cached", &cached, &reference.cached),
     ] {
         let variation = assert_token_predictions(
             &format!("{history}: {mode} for {prompt:?}"),
@@ -123,11 +163,11 @@ fn compare_shared_prefix(context: &mut LlamaContext, prompt: &str, history: &str
 
 #[test]
 fn isolated_prefix_sharing_preserves_logits() {
-    for prompt in PROMPTS {
+    for (prompt_index, prompt) in PROMPTS.iter().enumerate() {
         // No previous prompt history affects allocation. Retain the numerical
         // bound for this isolated prefix-copy baseline and its same-sequence
         // reference, including their matching prefill batches.
-        let variation = compare_shared_prefix(&mut fixed_context(), prompt, "isolated");
+        let variation = compare_shared_prefix(&mut fixed_context(), prompt_index, "isolated");
         assert!(
             variation < 0.01,
             "isolated prefix sharing changed the distribution by {variation} for {prompt:?}"
@@ -332,15 +372,16 @@ fn unified_kv_eviction_cold_retries_and_keeps_decoding() {
 
 #[test]
 fn prompt_history_preserves_token_predictions() {
-    let mut reversed = PROMPTS;
+    let forward: Vec<usize> = (0..PROMPTS.len()).collect();
+    let mut reversed = forward.clone();
     reversed.reverse();
-    for (history, prompts) in [("forward", PROMPTS), ("reverse", reversed)] {
+    for (history, prompt_order) in [("forward", forward), ("reverse", reversed)] {
         let mut context = fixed_context();
-        for prompt in prompts {
+        for prompt_index in prompt_order {
             // Retained sequences can change physical KV order and floating-point
             // accumulation even on the same CPU. Keep TV as a diagnostic (visible
             // with --nocapture), not a fixed bound across different KV layouts.
-            compare_shared_prefix(&mut context, prompt, history);
+            compare_shared_prefix(&mut context, prompt_index, history);
         }
     }
 }
